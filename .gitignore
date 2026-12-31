@@ -1,0 +1,32 @@
+# Python / Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large datasets, embeddings, checkpoints & run outputs
+artifacts/
+datasets/
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+*.lmdb
+*.mdb
+*.tsv
+*.sdf
+*.mol2
+*.log
+
+# Local credentials & IDE configs (NEVER commit secrets)
+other_server_usage.md
+.env
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

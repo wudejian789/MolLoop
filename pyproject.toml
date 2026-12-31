@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "molloop"
+version = "0.1.0"
+description = "Closed-loop in-context foundation model for feedback-driven molecular discovery"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.7",
+    "rdkit>=2024.9",
+    "numpy>=1.26,<3",
+    "scipy>=1.13",
+    "scikit-learn>=1.4",
+    "lmdb>=1.4",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["molloop*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
