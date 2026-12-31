@@ -756,6 +756,67 @@ def test_v8_unified_kernel_ens_consistency_gated_query_and_adaptive_deltasar() -
     assert m8.delta_sar_head.raw_density_decay.grad is not None
 
 
+def test_v9_decoupled_3d_domain_isolation_and_oos_bic_bma() -> None:
+    """Verify unified single-model zero-interference decoupled 3D pocket gating and out-of-sample BIC-BMA."""
+    torch.manual_seed(91)
+    cfg = MolLoopConfig(
+        mol_in_dim=48, target_in_dim=40, d_model=32, n_layers=2, n_heads=4, n_ensemble=2, n_prototypes=1,
+        chem_fp_dim=32, aux_mol_dim=16, aux_kernel_gamma=3.0, target_3d_dim=8, target_3d_dropout=0.4,
+        use_decoupled_3d=True, use_delta_sar_attn=True, use_adaptive_delta_sar=True,
+        use_asym_neg_kernel=True, use_surprise_gate=True, use_pre_exp_surprise=True,
+        use_gated_fail_query=True, use_domain_kernel=True,
+    )
+    model = MolLoop(cfg).eval()
+    t_seq = torch.randn(1, 32)
+    t_3d_a = torch.randn(1, 8)
+    t_3d_b = torch.zeros(1, 8)
+    t_a = torch.cat([t_seq, t_3d_a], dim=-1)
+    t_b = torch.cat([t_seq, t_3d_b], dim=-1)
+    has_t = torch.tensor([True])
+
+    with torch.no_grad():
+        # 1. On binary HTS (is_cont=False), 3D pocket MUST be strictly masked out (bit-identical to zero-3D!)
+        c_bin_a = model.target_encoder(t_a, has_t, 1, t_a.device, assay_is_cont=torch.tensor([False]))
+        c_bin_b = model.target_encoder(t_b, has_t, 1, t_b.device, assay_is_cont=torch.tensor([False]))
+        assert torch.equal(c_bin_a, c_bin_b), "Decoupled 3D must have 0.0 effect on binary HTS!"
+
+        # 2. On continuous affinity (is_cont=True), 3D pocket cleanly modulates c0
+        c_cont_a = model.target_encoder(t_a, has_t, 1, t_a.device, assay_is_cont=torch.tensor([True]))
+        c_cont_b = model.target_encoder(t_b, has_t, 1, t_b.device, assay_is_cont=torch.tensor([True]))
+        assert not torch.allclose(c_cont_a, c_cont_b, atol=1e-5), "Decoupled 3D must modulate continuous affinity!"
+        assert torch.equal(c_cont_b, c_bin_b), "Zero-3D continuous must match clean sequence identity!"
+
+        # 3. Out-of-sample prior_t0_mean is returned and used cleanly by BIC-BMA ENS!
+        pool = torch.rand(12, 48)
+        pz = model.encode_molecules(pool)
+        obs = [0, 1, 2, 3]
+        obs_vals = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        fb = torch.from_numpy(encode_feedback_array(obs_vals, False)).unsqueeze(0)
+        st = model.infer_query_state(
+            pz[obs].unsqueeze(0), fb, torch.ones(1, 4, dtype=torch.bool),
+            t_a, has_t, torch.tensor([False]), ctx_feats=pool[obs].unsqueeze(0), batch_size=1,
+        )
+        assert st.get("q_pos_t0") is not None
+        out = model.score_embeddings(st, pz.unsqueeze(0), cand_feats=pool.unsqueeze(0))
+        assert "prior_t0_mean" in out and torch.isfinite(out["prior_t0_mean"]).all()
+        ens_sc = model.score_nonmyopic_ens(
+            st, pz, pool, out["mean"][0], out["gp_std"][0], obs, rem_budget=5,
+            prior_mean=out["prior_mean"][0], obs_values=obs_vals,
+        )
+        assert ens_sc.shape == (12,) and torch.isfinite(ens_sc).all()
+
+    # 4. Zero gradient leakage from 3D branch back into sequence encoder when has_3d == 1!
+    model.train()
+    model.target_encoder.target_3d_dropout = 0.0
+    model.zero_grad()
+    c_only_3d = model.target_encoder(t_a, has_t, 1, t_a.device, assay_is_cont=torch.tensor([True]))
+    c_only_3d.pow(2).sum().backward()
+    seq_grad_norm = sum(p.grad.abs().sum().item() for p in model.target_encoder.net.parameters() if p.grad is not None)
+    d3_grad_norm = sum(p.grad.abs().sum().item() for p in model.target_encoder.net_3d.parameters() if p.grad is not None)
+    assert seq_grad_norm == 0.0, f"Expected zero 3D->seq gradient interference, got {seq_grad_norm}"
+    assert d3_grad_norm > 0.0, "Expected non-zero gradient in 3D residual branch!"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(list(globals().items())):
         if _name.startswith("test_") and callable(_fn):

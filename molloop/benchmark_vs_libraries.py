@@ -830,7 +830,7 @@ class FastGPUMolLoopPolicy(BaseDiscoveryPolicy):
             and len(obs_indices) > 0
             and bool((obs_values > 0.5).sum() > 0)
         )
-        means, gp_stds, ens_stds, priors, sars, sims, k_po_chunks = [], [], [], [], [], [], []
+        means, gp_stds, ens_stds, priors, priors_t0, sars, sims, k_po_chunks = [], [], [], [], [], [], [], []
         for s in range(0, n, 8192):
             e = min(s + 8192, n)
             cz = pool_z_h[s:e].float().unsqueeze(0)
@@ -840,6 +840,8 @@ class FastGPUMolLoopPolicy(BaseDiscoveryPolicy):
             gp_stds.append(out["gp_std"][0])
             if self.use_budget_policy or self.use_ens_lookahead:
                 priors.append(out["prior_mean"][0])
+            if need_bma_k:
+                priors_t0.append(out.get("prior_t0_mean", out["prior_mean"])[0])
             if self.use_budget_policy:
                 ens_stds.append(out["ens_std"][0])
                 sars.append(out.get("delta_sar_mean", torch.zeros_like(out["mean"]))[0])
@@ -885,7 +887,8 @@ class FastGPUMolLoopPolicy(BaseDiscoveryPolicy):
             if rem_budget <= 1 or n_unobs <= 2 or state.get("gp_chol") is None:
                 score = (mu_t + self.ucb_beta * sd_t).cpu().numpy()
             elif need_bma_k and k_po_chunks:
-                pr_t = torch.cat(priors, dim=0)
+                # Strictly out-of-sample pre-experiment t=0 prior for unbiased Schwarz BIC Bayes Factor!
+                pr_t = torch.cat(priors_t0, dim=0) if priors_t0 else torch.cat(priors, dim=0)
                 y_bin = torch.from_numpy((obs_values > 0.5).astype(np.float32)).to(self.device)
                 k_obs = int(y_bin.numel())
                 prior_p = max(0.05, min(0.5, float(y_bin.mean().item())))

@@ -62,6 +62,7 @@ def main() -> None:
         predictor = MolLoopPredictor.from_checkpoint(args.checkpoint, device=device)
     elif args.demo_random_init:
         cfg = MolLoopConfig(
+            use_decoupled_3d=True,
             use_delta_sar_attn=True,
             use_adaptive_delta_sar=True,
             use_asym_neg_kernel=True,
@@ -72,7 +73,7 @@ def main() -> None:
             use_domain_kernel=True,
         )
         predictor = MolLoopPredictor(MolLoop(cfg), device=device)
-        print("[Demo] Using randomly initialized MolLoop v8 architecture (pass --checkpoint for trained weights).")
+        print("[Demo] Using randomly initialized unified MolLoop architecture (pass --checkpoint for trained weights).")
     else:
         raise SystemExit("Please pass --checkpoint <path/to/best.pt> or --demo-random-init")
 

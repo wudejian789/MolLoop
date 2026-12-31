@@ -200,6 +200,7 @@ def train_stage1(args: argparse.Namespace) -> None:
         use_v5_policy_feats=args.use_v5_policy_feats,
         target_3d_dim=args.target_3d_dim,
         target_3d_dropout=args.target_3d_dropout,
+        use_decoupled_3d=args.use_decoupled_3d,
         use_surprise_gate=args.use_surprise_gate,
         use_pre_exp_surprise=args.use_pre_exp_surprise,
         use_gated_fail_query=args.use_gated_fail_query,
@@ -468,6 +469,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--use-v5-policy-feats", action="store_true", help="Enable 15-d EIG + DeltaSAR features in Stage 2 policy head")
     p.add_argument("--target-3d-dim", type=int, default=0, help="Trailing 3D pocket embedding dim in target_feats (e.g. 128)")
     p.add_argument("--target-3d-dropout", type=float, default=0.35, help="3D pocket modality dropout during Stage 1 training")
+    p.add_argument("--use-decoupled-3d", action="store_true", help="Zero-interference domain-decoupled 3D residual pocket branch (unifies Full + No3D into ONE model!)")
     p.add_argument("--use-surprise-gate", action="store_true", help="Enable Surprise-Gated Binary Failure Falsification Residual (v6/v7/v8)")
     p.add_argument("--use-pre-exp-surprise", action="store_true", help="Enable TRUE Pre-Experiment Surprise for Binary Failure Falsification (v7/v8)")
     p.add_argument("--use-gated-fail-query", action="store_true", help="Enable v8 Surprise-Gated Residual Query Update + Unified Schur-PSD Failure Kernel")

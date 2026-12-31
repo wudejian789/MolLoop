@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MolLoop v8-No3D: Sequence-Only / Pocket-Free Flagship (8.51M params)
-# Recommended for ultra-sparse HTS screening (LIT-PCBA: 280 S1 / 243 S2, 14/15)
-# and DUD-E multi-series scaffold hopping (88.55% HR, 26.81 unique scaffolds).
+# Benchmark Isolation Control (NOT for Deployment): Strict Causal Temporal <=2020
+# Trains strictly on <= 2020 records with causally recomputed thresholds and
+# <= 2020 ESM-2 PCA solely to benchmark prospective 2021-2026 generalization.
 # ==============================================================================
 set -euo pipefail
 
-SEED="${1:-42}"
-OUT_DIR="${2:-artifacts/stage1-v8-no3d-s${SEED}}"
+OUT_DIR="${1:-artifacts/stage1-control-temporal}"
 
 python -m molloop.train_stage1 \
   --data artifacts/bioassay-v1 \
-  --extra-data artifacts/bioassay-v2-extra \
-  --mol-emb artifacts/bioassay-v1/ouroboros_m1c_2048.npy \
+  --max-train-year 2020 \
+  --mol-emb artifacts/bioassay-v1/mol_emb_ouroboros.npy \
   --mol-fusion concat \
-  --target-emb artifacts/bioassay-v1/target_esm2_pca512.npy \
+  --target-emb artifacts/bioassay-v1/target_emb_esm2_pca128_le2020.npy \
   --target-fusion concat \
   --target-3d-dim 0 \
   --use-multiview \
@@ -36,13 +35,15 @@ python -m molloop.train_stage1 \
   --iso-weight 0.10 \
   --cross-target-weight 0.25 \
   --t0-intra-weight 0.35 \
+  --dropout 0.18 \
   --ema-decay 0.995 \
   --steps 2700 \
   --batch-size 32 \
   --lr 3e-4 \
   --weight-decay 3e-2 \
-  --eval-every 300 \
-  --val-assays 80 \
+  --eval-every 900 \
+  --val-assays 100 \
+  --workers 4 \
   --bf16 \
-  --seed "${SEED}" \
+  --seed 42 \
   --output "${OUT_DIR}"

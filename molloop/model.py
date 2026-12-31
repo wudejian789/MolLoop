@@ -34,6 +34,7 @@ class MolLoopConfig:
     use_v5_policy_feats: bool = False
     target_3d_dim: int = 0
     target_3d_dropout: float = 0.0
+    use_decoupled_3d: bool = False
     use_surprise_gate: bool = False
     use_pre_exp_surprise: bool = False
     use_gated_fail_query: bool = False
@@ -200,10 +201,12 @@ class TargetEncoder(nn.Module):
         dropout: float,
         target_3d_dim: int = 0,
         target_3d_dropout: float = 0.0,
+        decoupled_3d: bool = False,
     ):
         super().__init__()
         self.target_3d_dim = int(target_3d_dim)
         self.target_3d_dropout = float(target_3d_dropout)
+        self.decoupled_3d = bool(decoupled_3d)
         seq_dim = in_dim - self.target_3d_dim if self.target_3d_dim > 0 else in_dim
         self.net = nn.Sequential(
             nn.Linear(seq_dim, d_model * 2),
@@ -238,6 +241,7 @@ class TargetEncoder(nn.Module):
         has_target: torch.Tensor | None,
         batch_size: int,
         device: torch.device,
+        assay_is_cont: torch.Tensor | None = None,
     ) -> torch.Tensor:
         null_tok = self.null_token.expand(batch_size, 1, -1).to(device)
         if target_feats is None:
@@ -247,12 +251,23 @@ class TargetEncoder(nn.Module):
             x_3d = target_feats[..., -self.target_3d_dim :]
             c_seq = self.net(x_seq)
             has_3d = (x_3d.abs().sum(dim=-1, keepdim=True) > 1e-5).to(c_seq.dtype)
+            if self.decoupled_3d and assay_is_cont is not None:
+                # 3D crystal pockets apply strictly to continuous holo-structure assays (zero OOD shift on binary HTS!)
+                has_3d = has_3d * assay_is_cont.view(batch_size, 1).to(c_seq.dtype)
             if self.training and self.target_3d_dropout > 0.0:
                 keep_3d = (torch.rand(batch_size, 1, device=device) >= self.target_3d_dropout).to(c_seq.dtype)
                 has_3d = has_3d * keep_3d
             c_3d = self.net_3d(x_3d)
-            g_3d = torch.sigmoid(self.gate_3d(torch.cat([c_seq, c_3d], dim=-1)))
-            encoded = self.out_norm_3d(c_seq + has_3d * g_3d * c_3d).unsqueeze(1)
+            if self.decoupled_3d:
+                # Zero-interference residual 3D branch: c_seq never lazily co-adapts to 3D,
+                # and sequence-only / binary HTS episodes take the exact clean c_seq identity!
+                c_seq_det = c_seq.detach()
+                g_3d = torch.sigmoid(self.gate_3d(torch.cat([c_seq_det, c_3d], dim=-1)))
+                fused = self.out_norm_3d(c_seq_det + g_3d * c_3d)
+                encoded = torch.where(has_3d > 0.5, fused, c_seq).unsqueeze(1)
+            else:
+                g_3d = torch.sigmoid(self.gate_3d(torch.cat([c_seq, c_3d], dim=-1)))
+                encoded = self.out_norm_3d(c_seq + has_3d * g_3d * c_3d).unsqueeze(1)
         else:
             encoded = self.net(target_feats).unsqueeze(1)
         if has_target is None:
@@ -577,6 +592,7 @@ class MolLoop(nn.Module):
             config.dropout,
             target_3d_dim=config.target_3d_dim,
             target_3d_dropout=config.target_3d_dropout,
+            decoupled_3d=config.use_decoupled_3d,
         )
         self.feedback_encoder = FeedbackEncoder(d, rbf_bins=config.rbf_bins)
 
@@ -840,7 +856,7 @@ class MolLoop(nn.Module):
         else:
             bsz = 1
 
-        c0 = self.target_encoder(target_feats, has_target, bsz, device)
+        c0 = self.target_encoder(target_feats, has_target, bsz, device, assay_is_cont=assay_is_cont)
         mode_ids = torch.zeros(bsz, dtype=torch.long, device=device) if assay_is_cont is None else assay_is_cont.long().to(device)
         mode_tok = self.assay_mode_emb(mode_ids).unsqueeze(1)
         slots = self.prototype_slots.expand(bsz, -1, -1).to(device)
@@ -1013,6 +1029,9 @@ class MolLoop(nn.Module):
             "q_pos": q_pos,
             "q_neg": q_neg,
             "bias": bias,
+            "q_pos_t0": q_pos_t0,
+            "q_neg_t0": q_neg_t0,
+            "bias_t0": bias_t0,
             "is_cont": is_cont_batch,
             "is_all_neg": is_all_neg,
             "is_all_neg_bin": is_all_neg_bin,
@@ -1034,6 +1053,11 @@ class MolLoop(nn.Module):
         """Compute Dual-Scale Posterior: Global Dual-Prototype Prior + Exact Residual Learned-Kernel GP."""
         prior_ens = self._compute_global_prior(state["q_pos"], state["q_neg"], state["bias"], cand_z)
         prior_mean = prior_ens.mean(dim=1)
+        q_pos_t0 = state.get("q_pos_t0")
+        if q_pos_t0 is not None and (q_pos_t0 is not state["q_pos"]):
+            prior_t0_mean = self._compute_global_prior(q_pos_t0, state["q_neg_t0"], state["bias_t0"], cand_z).mean(dim=1)
+        else:
+            prior_t0_mean = prior_mean
         is_cont = state["is_cont"].view(-1, 1, 1)  # [B, 1, 1]
         pw = torch.sigmoid(self.raw_prior_weight_cont).float().view(1, -1, 1)
         m0_cont = pw * 2.0 * torch.tanh(prior_ens.float() / 2.5)
@@ -1108,6 +1132,7 @@ class MolLoop(nn.Module):
             "scores_ens": scores_ens,
             "prior_ens": prior_ens,
             "prior_mean": prior_mean,
+            "prior_t0_mean": prior_t0_mean,
             "mean": mean,
             "std": combined_std,
             "ens_std": ens_std,
@@ -1176,7 +1201,13 @@ class MolLoop(nn.Module):
             k_obs = int(y_bin.numel())
             prior_p = max(0.05, min(0.5, float(y_bin.mean().item())))
             b_bar = math.log(prior_p / (1.0 - prior_p))
-            s0_f = prior_mean.float()
+            # Strictly out-of-sample pre-experiment t=0 prior (eliminates in-sample Q_t overfitting in BIC!)
+            if state.get("q_pos_t0") is not None and (state["q_pos_t0"] is not state["q_pos"]):
+                s0_f = self._compute_global_prior(
+                    state["q_pos_t0"], state["q_neg_t0"], state["bias_t0"], pool_z.float().unsqueeze(0)
+                ).mean(dim=1)[0].float()
+            else:
+                s0_f = prior_mean.float()
             s0_z = (s0_f - s0_f.mean()) / s0_f.std().clamp(min=0.5)
             p0_cal_obs = torch.sigmoid(b_bar + s0_z[obs_t]).clamp(1e-4, 1.0 - 1e-4)
             ll_m1 = (y_bin * torch.log(p0_cal_obs) + (1.0 - y_bin) * torch.log(1.0 - p0_cal_obs)).sum()
