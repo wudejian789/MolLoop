@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Benchmark Isolation Control (NOT for Deployment): Strict Causal Temporal <=2020
-# Trains strictly on <= 2020 records with causally recomputed thresholds and
-# <= 2020 ESM-2 PCA solely to benchmark prospective 2021-2026 generalization.
+# Trains strictly on <= 2020 records (4,042 assays) with causally recomputed
+# thresholds, <= 2020 ESM-2 PCA + 94.3% 3D pockets, Sparse MMP-DeltaSAR, and
+# strictly <= 2020 Cross-Assay RAG bank for prospective 2021-2026 evaluation.
 # ==============================================================================
 set -euo pipefail
 
-OUT_DIR="${1:-artifacts/stage1-control-temporal}"
+OUT_DIR="${1:-artifacts/stage1-v10-ultimate-temporal}"
 
 python -m molloop.train_stage1 \
   --data artifacts/bioassay-v1 \
   --max-train-year 2020 \
   --mol-emb artifacts/bioassay-v1/mol_emb_ouroboros.npy \
   --mol-fusion concat \
-  --target-emb artifacts/bioassay-v1/target_emb_esm2_pca128_le2020.npy \
+  --target-emb artifacts/bioassay-v1/target_emb_esm2_3d_v10_258_le2020.npy \
   --target-fusion concat \
-  --target-3d-dim 0 \
+  --target-3d-dim 130 \
+  --target-3d-dropout 0.35 \
+  --use-decoupled-3d \
   --use-multiview \
   --aux-kernel-gamma 3.0 \
   --modality-dropout 0.15 \
   --use-delta-sar \
   --use-adaptive-delta-sar \
+  --use-mmp-delta-sar \
+  --use-cross-assay-rag \
+  --max-aux 16 \
+  --p-aux-dropout 0.25 \
   --use-asym-neg \
   --use-surprise-gate \
   --use-pre-exp-surprise \

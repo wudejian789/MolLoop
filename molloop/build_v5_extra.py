@@ -468,7 +468,7 @@ def build_v5_extra(args: argparse.Namespace) -> None:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--v1-dir", default="artifacts/bioassay-v1")
-    p.add_argument("--datasets-root", default=r"E:\MyProject\UniMolBERT\datasets")
+    p.add_argument("--datasets-root", default="datasets")
     p.add_argument("--output", default="artifacts/bioassay-v2-extra")
     p.add_argument("--seed", type=int, default=42)
     build_v5_extra(p.parse_args())

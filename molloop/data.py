@@ -530,7 +530,14 @@ class BioAssayCorpus:
         extra_dir: str | Path | None = None,
     ):
         self.data_dir = Path(data_dir)
-        self.extra_dir = Path(extra_dir) if extra_dir else None
+        if extra_dir:
+            if isinstance(extra_dir, (list, tuple)):
+                self.extra_dirs = [Path(p) for p in extra_dir if str(p).strip()]
+            else:
+                self.extra_dirs = [Path(p.strip()) for p in str(extra_dir).split(",") if p.strip()]
+        else:
+            self.extra_dirs = []
+        self.extra_dir = self.extra_dirs[0] if self.extra_dirs else None
         self.manifest = json.loads((self.data_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assay_meta = json.loads((self.data_dir / "assay_meta.json").read_text(encoding="utf-8"))
         self.mol_features = np.load(self.data_dir / "mol_features.npy", mmap_mode="r")
@@ -613,56 +620,108 @@ class BioAssayCorpus:
             self.rec_max_year = None
             self.rec_has_undated = None
 
-        # Optional strictly train-only v5/v7 augmentation pack (with runtime asymmetric 4-mer containment >= 0.08 guard!)
+        # Optional strictly train-only extra augmentation pack(s) (supports 1 or comma-separated multiple packs:
+        # e.g. bioassay-v2-extra,bioassay-v3-chembl37), each guarded by runtime asymmetric 4-mer containment >= 0.08!
+        self.mol_feat_segs: list[tuple[int, int, np.ndarray]] = [(0, self.base_n_mols, self.mol_features)]
+        self.mol_emb_segs: list[list[tuple[int, int, np.ndarray]]] = [
+            [(0, self.base_n_mols, em)] for em in self.mol_embs
+        ]
+        self.tgt_feat_segs: list[tuple[int, int, np.ndarray]] = [(0, self.base_n_targets, self.target_features)]
+        self.tgt_emb_segs: list[list[tuple[int, int, np.ndarray]]] = [
+            [(0, self.base_n_targets, te)] for te in self.target_embs
+        ]
+        # Keep legacy attributes pointing to first extra pack for backward compatibility
         self.extra_mol_features = None
         self.extra_mol_embs: list[np.ndarray] = []
         self.extra_target_features = None
         self.extra_target_embs: list[np.ndarray] = []
         self.extra_excluded_homologous_targets: set[int] = set()
-        if self.extra_dir is not None and (self.extra_dir / "extra_assays.npz").exists():
-            self.extra_mol_features = np.load(self.extra_dir / "extra_mol_features.npy", mmap_mode="r")
-            ex_smis = (self.extra_dir / "extra_mol_smiles.txt").read_text(encoding="utf-8").splitlines()
-            ex_scafs = (self.extra_dir / "extra_mol_scaffolds.txt").read_text(encoding="utf-8").splitlines()
+        self.total_n_mols = self.base_n_mols
+        self.total_n_targets = self.base_n_targets
+
+        forb_kmers = (
+            [
+                _sequence_kmers(t["sequence"], k=4)
+                for t in self.target_meta
+                if t.get("split") in ("valid", "test") and t.get("sequence")
+            ]
+            if self.target_meta
+            else []
+        )
+
+        for pack_idx, ex_dir in enumerate(self.extra_dirs):
+            if not (ex_dir / "extra_assays.npz").exists():
+                continue
+            ex_mf_path = ex_dir / "manifest.json"
+            if ex_mf_path.exists():
+                ex_mf = json.loads(ex_mf_path.read_text(encoding="utf-8"))
+                exp_m_off = int(ex_mf.get("mol_id_offset", ex_mf.get("base_v1_mols", self.total_n_mols)))
+                exp_t_off = int(ex_mf.get("target_idx_offset", ex_mf.get("base_v1_targets", self.total_n_targets)))
+                if exp_m_off != self.total_n_mols or exp_t_off != self.total_n_targets:
+                    raise ValueError(
+                        f"Extra pack {ex_dir} offset mismatch: expected (mol={exp_m_off}, tgt={exp_t_off}), "
+                        f"current corpus has (mol={self.total_n_mols}, tgt={self.total_n_targets}). "
+                        f"Check comma-separated --extra-data pack ordering!"
+                    )
+
+            ex_mol_f = np.load(ex_dir / "extra_mol_features.npy", mmap_mode="r")
+            ex_smis = (ex_dir / "extra_mol_smiles.txt").read_text(encoding="utf-8").splitlines()
+            ex_scafs = (ex_dir / "extra_mol_scaffolds.txt").read_text(encoding="utf-8").splitlines()
+            m_start = self.total_n_mols
+            m_end = m_start + len(ex_mol_f)
+            self.mol_feat_segs.append((m_start, m_end, ex_mol_f))
             self.mol_smiles = self.mol_smiles + ex_smis
             self.mol_scaffolds = self.mol_scaffolds + ex_scafs
+            self.total_n_mols = m_end
 
-            for ep in self.mol_emb_paths:
-                ex_p = self.extra_dir / f"extra_{ep.name}"
+            cur_ex_mol_embs: list[np.ndarray] = []
+            for ei, ep in enumerate(self.mol_emb_paths):
+                ex_p = ex_dir / f"extra_{ep.name}"
                 if not ex_p.exists():
-                    raise FileNotFoundError(f"Missing extra molecule embedding {ex_p} for --extra-data")
-                self.extra_mol_embs.append(np.load(ex_p, mmap_mode="r"))
+                    raise FileNotFoundError(f"Missing extra molecule embedding {ex_p} for --extra-data {ex_dir}")
+                arr = np.load(ex_p, mmap_mode="r")
+                self.mol_emb_segs[ei].append((m_start, m_end, arr))
+                cur_ex_mol_embs.append(arr)
 
-            self.extra_target_features = np.load(self.extra_dir / "extra_target_features.npy")
-            for tp in self.target_emb_paths:
-                ex_tp = self.extra_dir / f"extra_{tp.name}"
+            ex_tgt_f = np.load(ex_dir / "extra_target_features.npy")
+            t_start = self.total_n_targets
+            t_end = t_start + len(ex_tgt_f)
+            self.tgt_feat_segs.append((t_start, t_end, ex_tgt_f))
+            self.total_n_targets = t_end
+
+            cur_ex_tgt_embs: list[np.ndarray] = []
+            for ti, tp in enumerate(self.target_emb_paths):
+                ex_tp = ex_dir / f"extra_{tp.name}"
                 if ex_tp.exists():
-                    self.extra_target_embs.append(np.load(ex_tp))
+                    t_arr = np.load(ex_tp)
                 else:
-                    # Graceful zero-padding when optional 3D pocket embedding is absent for extra targets
-                    td = int(np.load(tp).shape[1])
-                    self.extra_target_embs.append(np.zeros((len(self.extra_target_features), td), dtype=np.float32))
+                    td = int(self.target_embs[ti].shape[1])
+                    t_arr = np.zeros((len(ex_tgt_f), td), dtype=np.float32)
+                self.tgt_emb_segs[ti].append((t_start, t_end, t_arr))
+                cur_ex_tgt_embs.append(t_arr)
+
+            if pack_idx == 0:
+                self.extra_mol_features = ex_mol_f
+                self.extra_mol_embs = cur_ex_mol_embs
+                self.extra_target_features = ex_tgt_f
+                self.extra_target_embs = cur_ex_tgt_embs
 
             # Runtime asymmetric 4-mer containment (>= 0.08) filter against ALL valid & test base targets!
-            ex_tmeta_p = self.extra_dir / "extra_target_meta.json"
-            if self.target_meta and ex_tmeta_p.exists():
-                forb_kmers = [
-                    _sequence_kmers(t["sequence"], k=4)
-                    for t in self.target_meta
-                    if t.get("split") in ("valid", "test") and t.get("sequence")
-                ]
+            ex_tmeta_p = ex_dir / "extra_target_meta.json"
+            if forb_kmers and ex_tmeta_p.exists():
                 ex_tmeta = json.loads(ex_tmeta_p.read_text(encoding="utf-8"))
                 for t in ex_tmeta:
                     seq = t.get("sequence") or ""
                     if seq and is_homologous_containment(seq, forb_kmers, k=4, containment_threshold=0.08):
                         self.extra_excluded_homologous_targets.add(int(t["target_idx"]))
 
-            ex_meta = json.loads((self.extra_dir / "extra_assay_meta.json").read_text(encoding="utf-8"))
+            ex_meta = json.loads((ex_dir / "extra_assay_meta.json").read_text(encoding="utf-8"))
             n_ex_drop = 0
             for m in ex_meta:
                 if int(m.get("target_idx", -1)) in self.extra_excluded_homologous_targets:
                     m["split"] = "excluded_homologous"
                     n_ex_drop += 1
-            ex_pack = np.load(self.extra_dir / "extra_assays.npz")
+            ex_pack = np.load(ex_dir / "extra_assays.npz")
             base_len = len(self.mol_ids)
             ex_len = len(ex_pack["mol_ids"])
             self.offsets = np.concatenate([self.offsets, ex_pack["offsets"][1:] + base_len], axis=0)
@@ -675,10 +734,10 @@ class BioAssayCorpus:
                 self.rec_has_undated = np.concatenate([self.rec_has_undated, np.ones(ex_len, dtype=np.bool_)], axis=0)
             self.assay_meta = self.assay_meta + ex_meta
             print(
-                f"[BioAssayCorpus+Extra] Total assays={len(self.assay_meta):,} (+{len(ex_meta) - n_ex_drop:,} clean train-only, "
-                f"excluded {n_ex_drop} assays across {len(self.extra_excluded_homologous_targets)} 4-mer-containment>=0.08 targets), "
-                f"total mols={len(self.mol_smiles):,} (+{len(ex_smis):,}), "
-                f"total targets={self.base_n_targets + len(self.extra_target_features):,} (+{len(self.extra_target_features):,})",
+                f"[BioAssayCorpus+{ex_dir.name}] Total assays={len(self.assay_meta):,} (+{len(ex_meta) - n_ex_drop:,} clean train-only, "
+                f"excluded {n_ex_drop} assays across {len(self.extra_excluded_homologous_targets)} 4-mer>=0.08 targets), "
+                f"total mols={self.total_n_mols:,} (+{len(ex_smis):,}), "
+                f"total targets={self.total_n_targets:,} (+{len(ex_tgt_f):,})",
                 flush=True,
             )
 
@@ -735,49 +794,69 @@ class BioAssayCorpus:
             out.append(idx)
         return out
 
-    def _fetch_mol_array(self, base_arr: np.ndarray, extra_arr: np.ndarray | None, mol_ids: np.ndarray) -> np.ndarray:
-        if extra_arr is None or len(mol_ids) == 0:
-            return np.asarray(base_arr[mol_ids], dtype=np.float32)
+    def _fetch_mol_segs(self, segs: list[tuple[int, int, np.ndarray]], mol_ids: np.ndarray) -> np.ndarray:
+        if len(segs) == 1 or len(mol_ids) == 0:
+            return np.asarray(segs[0][2][mol_ids], dtype=np.float32)
         mids = np.asarray(mol_ids, dtype=np.int64)
-        is_ex = mids >= self.base_n_mols
-        if not np.any(is_ex):
-            return np.asarray(base_arr[mids], dtype=np.float32)
-        if np.all(is_ex):
-            return np.asarray(extra_arr[mids - self.base_n_mols], dtype=np.float32)
-        out = np.empty((len(mids), base_arr.shape[1]), dtype=np.float32)
-        out[~is_ex] = np.asarray(base_arr[mids[~is_ex]], dtype=np.float32)
-        out[is_ex] = np.asarray(extra_arr[mids[is_ex] - self.base_n_mols], dtype=np.float32)
+        # Fast path when all mol_ids live inside one segment (most common!)
+        mn, mx = int(mids.min()), int(mids.max())
+        for s, e, arr in segs:
+            if mn >= s and mx < e:
+                return np.asarray(arr[mids - s], dtype=np.float32)
+        out = np.empty((len(mids), segs[0][2].shape[1]), dtype=np.float32)
+        for s, e, arr in segs:
+            mask = (mids >= s) & (mids < e)
+            if np.any(mask):
+                out[mask] = np.asarray(arr[mids[mask] - s], dtype=np.float32)
         return out
 
     def get_mol_feats(self, mol_ids: np.ndarray) -> np.ndarray:
         if not self.mol_embs:
-            return self._fetch_mol_array(self.mol_features, self.extra_mol_features, mol_ids)
+            return self._fetch_mol_segs(self.mol_feat_segs, mol_ids)
         parts = []
         if self.mol_fusion != "replace":
-            parts.append(self._fetch_mol_array(self.mol_features, self.extra_mol_features, mol_ids))
-        for ei, em in enumerate(self.mol_embs):
-            ex_em = self.extra_mol_embs[ei] if ei < len(self.extra_mol_embs) else None
-            ext = self._fetch_mol_array(em, ex_em, mol_ids)
+            parts.append(self._fetch_mol_segs(self.mol_feat_segs, mol_ids))
+        for ei in range(len(self.mol_embs)):
+            ext = self._fetch_mol_segs(self.mol_emb_segs[ei], mol_ids)
             ext = np.nan_to_num(ext, nan=0.0, posinf=0.0, neginf=0.0)
             norms = np.linalg.norm(ext, axis=-1, keepdims=True)
             parts.append(ext / np.maximum(norms, 1e-6))
         return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=-1)
 
+    def _fetch_tgt_segs(self, segs: list[tuple[int, int, np.ndarray]], target_idx: int) -> np.ndarray:
+        for s, e, arr in segs:
+            if s <= target_idx < e:
+                return np.asarray(arr[target_idx - s], dtype=np.float32)
+        raise IndexError(f"target_idx {target_idx} out of bounds [0, {self.total_n_targets})")
+
     def get_target_feat(self, target_idx: int) -> np.ndarray:
-        total_t = self.base_n_targets + (len(self.extra_target_features) if self.extra_target_features is not None else 0)
-        if target_idx < 0 or target_idx >= total_t:
+        if target_idx < 0 or target_idx >= self.total_n_targets:
             return np.zeros(self.target_feat_dim, dtype=np.float32)
-        is_base = target_idx < self.base_n_targets
-        base = self.target_features[target_idx].astype(np.float32, copy=False) if is_base else self.extra_target_features[target_idx - self.base_n_targets].astype(np.float32, copy=False)
+        base = self._fetch_tgt_segs(self.tgt_feat_segs, target_idx)
         if not self.target_embs:
             return base
         parts = [] if self.target_fusion == "replace" else [base]
-        for ti, te in enumerate(self.target_embs):
-            raw = te[target_idx] if is_base else self.extra_target_embs[ti][target_idx - self.base_n_targets]
-            ext = np.nan_to_num(np.asarray(raw, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-            nrm = float(np.linalg.norm(ext))
-            if nrm > 1e-6:
-                ext = ext / nrm
+        for ti in range(len(self.target_embs)):
+            raw = self._fetch_tgt_segs(self.tgt_emb_segs[ti], target_idx)
+            ext = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
+            # Preserve optional multi-block norm (e.g. 128-d ESM2 + 128-d 3D + 2-d quality flags)
+            # NOTE: legacy v6-v9 passed [128-d ESM2 | 128-d 3D] normalized jointly; keep exact behavior for <=256-d,
+            # and preserve trailing [is_holo, conf] flags un-distorted for 258-d v10 target embeddings!
+            if ext.shape[0] == 258:
+                esm_p = ext[:128]
+                p3d_p = ext[128:256]
+                flg_p = ext[256:258]
+                en = float(np.linalg.norm(esm_p))
+                pn = float(np.linalg.norm(p3d_p))
+                if en > 1e-6:
+                    esm_p = esm_p / en
+                if pn > 1e-6:
+                    p3d_p = p3d_p / pn
+                ext = np.concatenate([esm_p, p3d_p, flg_p], axis=0)
+            else:
+                nrm = float(np.linalg.norm(ext))
+                if nrm > 1e-6:
+                    ext = ext / nrm
             parts.append(ext)
         return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=-1)
 
@@ -838,8 +917,14 @@ def compute_litpcba_exclusions(
     lit_p = Path(litpcba_dir)
     lit_smiles = set(json.loads((lit_p / "mol_smiles.json").read_text(encoding="utf-8")))
     corpus_smiles = (data_p / "mol_smiles.txt").read_text(encoding="utf-8").splitlines()
-    if extra_dir and (Path(extra_dir) / "extra_mol_smiles.txt").exists():
-        corpus_smiles = corpus_smiles + (Path(extra_dir) / "extra_mol_smiles.txt").read_text(encoding="utf-8").splitlines()
+    extra_paths = (
+        [Path(p.strip()) for p in str(extra_dir).split(",") if p.strip()]
+        if extra_dir
+        else []
+    )
+    for ep in extra_paths:
+        if (ep / "extra_mol_smiles.txt").exists():
+            corpus_smiles = corpus_smiles + (ep / "extra_mol_smiles.txt").read_text(encoding="utf-8").splitlines()
     excl_mols = {i for i, s in enumerate(corpus_smiles) if s in lit_smiles}
 
     # Extract exact LIT-PCBA protein sequences from manifest OR raw LIT-PCBA_full_data.tgz
@@ -868,8 +953,9 @@ def compute_litpcba_exclusions(
     tmeta_path = data_p / "target_meta.json"
     if tmeta_path.exists():
         tmeta_all.extend(json.loads(tmeta_path.read_text(encoding="utf-8")))
-    if extra_dir and (Path(extra_dir) / "extra_target_meta.json").exists():
-        tmeta_all.extend(json.loads((Path(extra_dir) / "extra_target_meta.json").read_text(encoding="utf-8")))
+    for ep in extra_paths:
+        if (ep / "extra_target_meta.json").exists():
+            tmeta_all.extend(json.loads((ep / "extra_target_meta.json").read_text(encoding="utf-8")))
     if tmeta_all:
         lit_names = {t["target"].split("_")[0].upper() for t in lit_manifest.get("targets", [])}
         lit_kmers = [_sequence_kmers(s, k=4) for s in lit_seqs if s]
@@ -912,6 +998,10 @@ class AssayEpisodeDataset(Dataset):
         n_bg_decoys: int = 0,
         p_binarize_cont: float = 0.0,
         exclude_hist_neg_from_cand: bool = False,
+        max_train_assays: int = 0,
+        rag_bank=None,
+        max_aux: int = 16,
+        p_aux_dropout: float = 0.25,
         seed: int = 42,
     ):
         self.corpus = corpus
@@ -923,6 +1013,10 @@ class AssayEpisodeDataset(Dataset):
         self.n_bg_decoys = int(n_bg_decoys)
         self.p_binarize_cont = float(p_binarize_cont)
         self.exclude_hist_neg_from_cand = bool(exclude_hist_neg_from_cand)
+        self.max_train_assays = int(max_train_assays)
+        self.rag_bank = rag_bank
+        self.max_aux = int(max_aux)
+        self.p_aux_dropout = float(p_aux_dropout)
         raw_indices = corpus.assay_indices(split)
         if self.max_train_year > 0 and split == "train":
             before = len(raw_indices)
@@ -967,6 +1061,23 @@ class AssayEpisodeDataset(Dataset):
             )
         else:
             self.indices = raw_indices
+        # Optional deterministic Assay Scaling Law cap (preserves exact source distribution proportions!)
+        if self.max_train_assays > 0 and split == "train" and len(self.indices) > self.max_train_assays:
+            rng_cap = np.random.default_rng(seed + 99991)
+            by_src_cap: dict[str, list[int]] = defaultdict(list)
+            for idx in self.indices:
+                by_src_cap[corpus.assay_meta[idx]["source"]].append(idx)
+            total_avail = len(self.indices)
+            kept_cap: list[int] = []
+            for s_name in sorted(by_src_cap.keys()):
+                s_list = by_src_cap[s_name]
+                alloc = max(1, int(round(self.max_train_assays * (len(s_list) / total_avail))))
+                alloc = min(alloc, len(s_list))
+                kept_cap.extend(rng_cap.choice(s_list, size=alloc, replace=False).tolist())
+            if len(kept_cap) > self.max_train_assays:
+                kept_cap = rng_cap.choice(kept_cap, size=self.max_train_assays, replace=False).tolist()
+            self.indices = sorted(int(x) for x in kept_cap)
+            print(f"[AssayScalingLaw:{split}] Stratified subsample -> {len(self.indices):,} / {total_avail:,} assays", flush=True)
         if not self.indices:
             raise ValueError(f"No assays found for split={split}")
         self.episodes_per_epoch = episodes_per_epoch
@@ -993,15 +1104,30 @@ class AssayEpisodeDataset(Dataset):
             self.bg_mol_pool = np.array(sorted(bg_set), dtype=np.int32)
             print(f"[CrossLib-Decoys:{split}] Built strictly train-only decoy pool: {len(self.bg_mol_pool):,} unique mols", flush=True)
 
-        # Balance sampling between continuous (BindingDB) and binary HTS (PCBA/etc.)
-        # proportional to sqrt(count) per source so neither dominates
+        # Domain-Balanced Source Sampling: allocate 70% continuous / 30% binary when both domains exist,
+        # and cap per-source sqrt weight at sqrt(1500) so massive ChEMBL continuous packs (26K+) never
+        # starve BindingDB, PCBA, ToxCast, or PubChem HTS binary screens!
         by_source: dict[str, list[int]] = defaultdict(list)
         for idx in self.indices:
             by_source[corpus.assay_meta[idx]["source"]].append(idx)
         self.sources = sorted(by_source.keys())
         self.by_source = by_source
-        raw_w = np.array([math.sqrt(len(by_source[s])) for s in self.sources], dtype=np.float64)
-        self.source_probs = raw_w / raw_w.sum()
+        cont_srcs = [s for s in self.sources if bool(corpus.assay_meta[by_source[s][0]]["is_continuous"])]
+        bin_srcs = [s for s in self.sources if not bool(corpus.assay_meta[by_source[s][0]]["is_continuous"])]
+        if cont_srcs and bin_srcs:
+            c_raw = {s: math.sqrt(min(len(by_source[s]), 1500)) for s in cont_srcs}
+            b_raw = {s: math.sqrt(min(len(by_source[s]), 1000)) for s in bin_srcs}
+            c_tot = sum(c_raw.values())
+            b_tot = sum(b_raw.values())
+            probs = [
+                (0.70 * c_raw[s] / c_tot) if s in c_raw else (0.30 * b_raw[s] / b_tot)
+                for s in self.sources
+            ]
+            self.source_probs = np.array(probs, dtype=np.float64)
+            self.source_probs /= self.source_probs.sum()
+        else:
+            raw_w = np.array([math.sqrt(min(len(by_source[s]), 1500)) for s in self.sources], dtype=np.float64)
+            self.source_probs = raw_w / raw_w.sum()
 
     def __len__(self) -> int:
         return self.episodes_per_epoch
@@ -1218,6 +1344,24 @@ class AssayEpisodeDataset(Dataset):
             "assay_is_cont": np.bool_(is_cont),
             "ctx_has_no_pos": np.bool_(ctx_has_no_pos),
         }
+        if self.rag_bank is not None:
+            if self.split == "train" and rng.random() < self.p_aux_dropout:
+                aux_feats = np.zeros((self.max_aux, self.corpus.mol_feat_dim), dtype=np.float32)
+                aux_fb = np.zeros((self.max_aux, 5), dtype=np.float32)
+                aux_mask = np.zeros(self.max_aux, dtype=np.bool_)
+            else:
+                aux_feats, aux_fb, aux_mask = self.rag_bank.retrieve_for_train_episode(
+                    assay_idx=assay_idx,
+                    has_target=has_target,
+                    ctx_feats=ctx_feats,
+                    ctx_fb=ctx_fb,
+                    ctx_mask=ctx_mask,
+                    max_tokens=self.max_aux,
+                    rng=rng,
+                )
+            out_item["aux_feats"] = aux_feats
+            out_item["aux_fb"] = aux_fb
+            out_item["aux_mask"] = aux_mask
         if self.n_bg_decoys > 0 and self.bg_mol_pool is not None and len(self.bg_mol_pool) > self.n_bg_decoys:
             assay_m_set = set(int(m) for m in mol_ids)
             picks = rng.choice(self.bg_mol_pool, size=self.n_bg_decoys + 8, replace=False)

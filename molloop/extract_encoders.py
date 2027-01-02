@@ -709,9 +709,9 @@ def extract_unimol_and_drugclip(
 def extract_molmetalm(
     data_dir: str | Path,
     *,
-    ckpt_path: str = r"E:\MyProject\UniMolBERT\saved_models\pretrained\MolMetaLM_base_CollectedSMILES_acc0.467_swa10_s910k_1000k.pkl",
-    config_dir: str = r"E:\MyProject\UniMolBERT\bertModel\cus-llama2-base",
-    tokenizer_dir: str = r"E:\MyProject\UniMolBERT\bertModel\Tokenizer_final",
+    ckpt_path: str = "pretrained/MolMetaLM_base.pkl",
+    config_dir: str = "pretrained/molmetalm_config",
+    tokenizer_dir: str = "pretrained/molmetalm_tokenizer",
     batch_size: int = 128,
     max_len: int = 256,
 ) -> None:

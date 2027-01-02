@@ -10,6 +10,7 @@ import torch
 
 from .data import BioAssayCorpus, encode_feedback_array
 from .model import MolLoop
+from .rag import CrossAssayKnowledgeBank
 from .train_stage1 import load_checkpoint
 
 
@@ -40,6 +41,7 @@ def benchmark_million_scale_retrieval(
     ctx_k: int = 16,
     recall_m_list: list[int] = [500, 1000, 2000, 5000],
     whiten_lambda: float | None = None,
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Real 1.09-million-molecule Two-Stage Closed-Loop Retrieval benchmark.
@@ -54,7 +56,7 @@ def benchmark_million_scale_retrieval(
       (yielding O(N_lib * D / GPU_TFLOPS + M * K) per DMTA round instead of brute-force O(N_lib * K)).
     """
     model.eval()
-    n_lib = len(corpus.mol_smiles)
+    n_lib = corpus.base_n_mols
     d = model.config.d_model
 
     # 1. Offline one-time library encoding (amortized across ALL targets and ALL rounds!)
@@ -80,7 +82,11 @@ def benchmark_million_scale_retrieval(
     whiten_Wdual_t = None
     if whiten_lambda is not None and whiten_lambda >= 0.0:
         t_w0 = time.perf_counter()
-        train_mids = sorted({int(m) for aidx in corpus.assay_indices("train") for m in corpus.get_assay(int(aidx))["mol_ids"]})
+        train_mids = sorted({
+            int(m) for aidx in corpus.assay_indices("train")
+            for m in corpus.get_assay(int(aidx))["mol_ids"]
+            if int(m) < n_lib
+        })
         rng_w = np.random.default_rng(seed)
         samp = np.asarray(rng_w.choice(train_mids, size=min(100000, len(train_mids)), replace=False), dtype=np.int64)
         mu_np, W_np, Wdual_np = fit_zca_shrinkage_whitening(lib_z_cpu[samp].float().numpy(), whiten_lambda)
@@ -151,12 +157,21 @@ def benchmark_million_scale_retrieval(
         ctx_z = lib_z[torch.from_numpy(ctx_mids.astype(np.int64)).to(device)].float().unsqueeze(0)
         fb = torch.from_numpy(encode_feedback_array(values[ctx_local], True)).unsqueeze(0).to(device)
         ctx_mask = torch.ones((1, ctx_k), dtype=torch.bool, device=device)
-        t_feat = torch.from_numpy(corpus.get_target_feat(assay["target_idx"])).unsqueeze(0).to(device)
+        t_feat_np = corpus.get_target_feat(assay["target_idx"])
+        t_feat = torch.from_numpy(t_feat_np).unsqueeze(0).to(device)
         has_t = torch.tensor([True], dtype=torch.bool, device=device)
         is_c = torch.tensor([True], dtype=torch.bool, device=device)
 
-        # Also measure t=0 target-only recall across 1.09M library (uses decoupled xt_head when enabled!)
-        st0 = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1)
+        aux_z = aux_fb = aux_mask = None
+        if rag_bank is not None and model.config.use_cross_assay_rag:
+            af_np, afb_np, am_np = rag_bank.retrieve_by_target(t_feat_np, top_r=3, max_tokens=16)
+            if bool(np.any(am_np)):
+                aux_z = model.encode_molecules(torch.from_numpy(af_np).to(device)).unsqueeze(0)
+                aux_fb = torch.from_numpy(afb_np).unsqueeze(0).to(device)
+                aux_mask = torch.from_numpy(am_np).unsqueeze(0).to(device)
+
+        # Also measure t=0 target-only recall across 1.09M library (uses decoupled xt_head + optional RAG!)
+        st0 = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1, aux_z=aux_z, aux_fb=aux_fb, aux_mask=aux_mask)
         q0 = model.get_xt_query(st0)
         if lib_z_w is not None:
             q0_w = torch.nn.functional.normalize(torch.matmul(q0[0].float(), whiten_Wdual_t), dim=-1, eps=1e-6).half()
@@ -168,7 +183,10 @@ def benchmark_million_scale_retrieval(
         if device.type == "cuda":
             torch.cuda.synchronize()
         ta0 = time.perf_counter()
-        state = model.infer_query_state(ctx_z, fb, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_feats.unsqueeze(0), batch_size=1)
+        state = model.infer_query_state(
+            ctx_z, fb, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_feats.unsqueeze(0), batch_size=1,
+            aux_z=aux_z, aux_fb=aux_fb, aux_mask=aux_mask,
+        )
         q_mips, _ = model.get_mips_query(state)
         if lib_z_w is not None:
             q_w = torch.nn.functional.normalize(torch.matmul(q_mips[0].float(), whiten_Wdual_t), dim=-1, eps=1e-6).half()
@@ -278,6 +296,7 @@ def benchmark_million_scale_retrieval(
 def main() -> None:
     p = argparse.ArgumentParser(description="Real 1.09M-molecule two-stage MIPS + Residual GP retrieval benchmark")
     p.add_argument("--data", required=True)
+    p.add_argument("--extra-data", default="", help="Optional extra training packs for Cross-Assay RAG bank")
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--mol-emb", default=None)
@@ -288,20 +307,29 @@ def main() -> None:
     p.add_argument("--num-assays", type=int, default=40)
     p.add_argument("--ctx-k", type=int, default=16)
     p.add_argument("--whiten-lambda", type=float, default=None, help="Optional ZCA shrinkage whitening lambda (e.g. 0.05) fitted on train mols")
+    p.add_argument("--no-rag", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     corpus = BioAssayCorpus(
         args.data,
+        extra_dir=args.extra_data or None,
         mol_emb_path=args.mol_emb,
         target_emb_path=args.target_emb,
         mol_fusion=args.mol_fusion,
         target_fusion=args.target_fusion,
     )
     model, _ = load_checkpoint(args.checkpoint, device=device)
+    rag_bank = None
+    if model.config.use_cross_assay_rag and (not args.no_rag):
+        rag_bank = CrossAssayKnowledgeBank(
+            corpus, corpus.assay_indices("train"),
+            target_3d_dim=model.config.target_3d_dim, precompute_train_nbrs=False, seed=args.seed,
+        )
     res = benchmark_million_scale_retrieval(
-        model, corpus, device, split=args.split, num_assays=args.num_assays, ctx_k=args.ctx_k, whiten_lambda=args.whiten_lambda, seed=args.seed
+        model, corpus, device, split=args.split, num_assays=args.num_assays, ctx_k=args.ctx_k,
+        whiten_lambda=args.whiten_lambda, rag_bank=rag_bank, seed=args.seed,
     )
     res["whiten_lambda"] = args.whiten_lambda
     out_path = Path(args.output)

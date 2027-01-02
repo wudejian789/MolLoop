@@ -1,13 +1,13 @@
-"""Standalone MolLoop v8 Inference Demo.
+"""Standalone MolLoop (v10 Unified) Inference Demo.
 
 Demonstrates all three inference modes with zero parameter fine-tuning:
-  1. Zero-shot virtual screening (t = 0) given a protein sequence.
+  1. Zero-shot virtual screening (t = 0) given a protein sequence (and optional 3D pocket).
   2. Closed-loop in-context screening (t >= 1) with BOTH positive hits and experimental failures.
   3. Zero-shot Multi-Objective Optimization (MPO) combining on-target activity and off-target/toxicity avoidance.
 
 Usage:
   # With a trained checkpoint:
-  python scripts/infer_demo.py --checkpoint artifacts/stage1-v8-full/best.pt
+  python scripts/infer_demo.py --checkpoint artifacts/stage1-v10-ultimate-s42/best.pt
 
   # Quick out-of-the-box smoke test (no checkpoint required):
   python scripts/infer_demo.py --demo-random-init
@@ -52,9 +52,9 @@ TOX_HISTORY = [
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="MolLoop v8 zero-shot, closed-loop, and MPO inference demo")
-    p.add_argument("--checkpoint", type=str, default="", help="Path to trained MolLoop v8 .pt checkpoint")
-    p.add_argument("--demo-random-init", action="store_true", help="Run API smoke test with fresh v8 weights")
+    p = argparse.ArgumentParser(description="MolLoop v10 unified zero-shot, closed-loop, and MPO inference demo")
+    p.add_argument("--checkpoint", type=str, default="", help="Path to trained MolLoop v10 .pt checkpoint")
+    p.add_argument("--demo-random-init", action="store_true", help="Run API smoke test with fresh v10 weights")
     args = p.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -65,6 +65,8 @@ def main() -> None:
             use_decoupled_3d=True,
             use_delta_sar_attn=True,
             use_adaptive_delta_sar=True,
+            use_mmp_delta_sar=True,
+            use_cross_assay_rag=True,
             use_asym_neg_kernel=True,
             use_surprise_gate=True,
             use_pre_exp_surprise=True,
@@ -73,7 +75,7 @@ def main() -> None:
             use_domain_kernel=True,
         )
         predictor = MolLoopPredictor(MolLoop(cfg), device=device)
-        print("[Demo] Using randomly initialized unified MolLoop architecture (pass --checkpoint for trained weights).")
+        print("[Demo] Using randomly initialized unified MolLoop v10 architecture (pass --checkpoint for trained weights).")
     else:
         raise SystemExit("Please pass --checkpoint <path/to/best.pt> or --demo-random-init")
 

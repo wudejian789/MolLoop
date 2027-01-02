@@ -817,6 +817,134 @@ def test_v9_decoupled_3d_domain_isolation_and_oos_bic_bma() -> None:
     assert d3_grad_norm > 0.0, "Expected non-zero gradient in 3D residual branch!"
 
 
+def test_v10_mmp_substructure_deltasar_zero_shortcut_directionality_and_perm_invariance() -> None:
+    """Verify v10 Directed Substructure-Delta MMP-DeltaSAR:
+    1) Zero self-memorization shortcut (identical molecule -> exact 0.0 MMP delta),
+    2) Strict add-vs-remove R-group directionality,
+    3) Exact permutation invariance over context ordering,
+    4) Chunked large-pool inference exactness & clean gradient flow."""
+    torch.manual_seed(101)
+    cfg = MolLoopConfig(
+        mol_in_dim=64, target_in_dim=32, d_model=32, n_layers=2, n_heads=4, n_ensemble=2, n_prototypes=1,
+        chem_fp_dim=48, aux_mol_dim=16, aux_kernel_gamma=3.0, use_delta_sar_attn=True,
+        use_adaptive_delta_sar=True, use_mmp_delta_sar=True, use_asym_neg_kernel=True,
+        use_surprise_gate=True, use_pre_exp_surprise=True, use_gated_fail_query=True, use_domain_kernel=True,
+    )
+    model = MolLoop(cfg).eval()
+    with torch.no_grad():
+        model.delta_sar_head.to_grad.weight.normal_(0.0, 0.25)
+        model.delta_sar_head.to_mmp_grad.weight.normal_(0.0, 0.25)
+
+    # Construct an observed molecule m0 and two single-bit R-group analogs: m_add (adds bits) and m_rem (removes bits)
+    base_fp = torch.zeros(64)
+    base_fp[:24] = 1.0
+    base_fp[48:] = torch.randn(16)
+    m_add = base_fp.clone()
+    m_add[24:28] = 1.0  # added functional group!
+    m_rem = base_fp.clone()
+    m_rem[20:24] = 0.0  # removed functional group!
+
+    ctx_f = torch.stack([base_fp, m_add, m_rem, torch.rand(64)], dim=0).unsqueeze(0)  # [1, 4, 64]
+    cand_f = torch.stack([base_fp, m_add, m_rem], dim=0).unsqueeze(0)  # [1, 3, 64]
+    vals = np.array([7.0, 8.5, 5.5, 6.2], dtype=np.float32)
+    fb = torch.from_numpy(encode_feedback_array(vals, True)).unsqueeze(0)
+    mask = torch.ones(1, 4, dtype=torch.bool)
+
+    with torch.no_grad():
+        # 1. Zero shortcut check on isolated single-context self-match (m0 vs m0)
+        z0 = model.encode_molecules(base_fp.view(1, 1, -1))
+        st0 = model.infer_query_state(z0, fb[:, :1], mask[:, :1], None, torch.tensor([False]), torch.tensor([True]), ctx_feats=base_fp.view(1, 1, -1), batch_size=1)
+        out_self = model.score_embeddings(st0, z0, cand_feats=base_fp.view(1, 1, -1))
+        assert abs(float(out_self["delta_sar_mean"][0, 0].item())) < 1e-6, "MMP-DeltaSAR must be 0 on identical molecule!"
+
+        # 2. Asymmetric add vs remove directionality around m0!
+        z_add = model.encode_molecules(m_add.view(1, 1, -1))
+        z_rem = model.encode_molecules(m_rem.view(1, 1, -1))
+        d_add = float(model.score_embeddings(st0, z_add, cand_feats=m_add.view(1, 1, -1))["delta_sar_mean"][0, 0].item())
+        d_rem = float(model.score_embeddings(st0, z_rem, cand_feats=m_rem.view(1, 1, -1))["delta_sar_mean"][0, 0].item())
+        assert abs(d_add - d_rem) > 1e-5, f"Expected distinct add vs remove MMP delta, got {d_add} vs {d_rem}"
+
+        # 3. Strict permutation invariance across context ordering
+        out1 = model(cand_f, ctx_f, fb, mask, None, torch.tensor([False]), torch.tensor([True]))
+        perm = torch.tensor([2, 0, 3, 1])
+        out2 = model(cand_f, ctx_f[:, perm], fb[:, perm], mask[:, perm], None, torch.tensor([False]), torch.tensor([True]))
+        assert torch.allclose(out1["mean"], out2["mean"], atol=1e-5), "MMP-DeltaSAR broke permutation invariance!"
+
+        # 4. Large-pool chunked inference (>128) runs cleanly with finite outputs
+        big_cand = torch.cat([cand_f, torch.rand(1, 200, 64)], dim=1)
+        out_big = model(big_cand, ctx_f, fb, mask, None, torch.tensor([False]), torch.tensor([True]))
+        assert out_big["mean"].shape == (1, 203) and torch.isfinite(out_big["mean"]).all()
+        assert torch.allclose(out_big["mean"][:, :3], out1["mean"], atol=1e-5), "Chunked MMP inference mismatch!"
+
+    # 5. Clean gradient flow through mmp_add_proj, mmp_rem_proj, to_mmp_grad
+    model.train()
+    model.zero_grad()
+    out_tr = model(cand_f, ctx_f, fb, mask, None, torch.tensor([False]), torch.tensor([True]))
+    out_tr["scores_ens"].pow(2).mean().backward()
+    assert model.delta_sar_head.mmp_add_proj.weight.grad is not None
+    assert model.delta_sar_head.mmp_rem_proj.weight.grad is not None
+    assert model.delta_sar_head.to_mmp_grad.weight.grad is not None
+
+
+def test_v10_cross_assay_rag_icl_and_258d_decoupled_3d() -> None:
+    """Verify v10 Cross-Assay RAG-ICL (GP isolation, standalone mode, permutation invariance, gradients)
+    and 258-d quality-flag-safe decoupled 3D target encoding."""
+    torch.manual_seed(102)
+    cfg = MolLoopConfig(
+        mol_in_dim=64, target_in_dim=42, d_model=32, n_layers=2, n_heads=4, n_ensemble=2, n_prototypes=1,
+        chem_fp_dim=48, aux_mol_dim=16, aux_kernel_gamma=3.0, target_3d_dim=10, target_3d_dropout=0.0,
+        use_decoupled_3d=True, use_delta_sar_attn=True, use_adaptive_delta_sar=True, use_mmp_delta_sar=True,
+        use_cross_assay_rag=True, use_asym_neg_kernel=True, use_surprise_gate=True,
+        use_pre_exp_surprise=True, use_gated_fail_query=True, use_domain_kernel=True,
+    )
+    model = MolLoop(cfg).eval()
+    with torch.no_grad():
+        model.feedback_encoder.aux_sim_to_film.weight.normal_(0.0, 0.2)
+
+    cand = torch.rand(2, 10, 64)
+    ctx = torch.rand(2, 5, 64)
+    ctx_fb = torch.zeros(2, 5, 4)
+    ctx_fb[1, :, 0] = 1.0
+    ctx_fb[1, :, 1] = torch.linspace(0.0, 1.0, 5)
+    ctx_mask = torch.ones(2, 5, dtype=torch.bool)
+    aux = torch.rand(2, 6, 64)
+    aux_fb = torch.zeros(2, 6, 5)
+    aux_fb[:, :3, 1] = 1.0
+    aux_fb[:, :, 4] = 0.75  # retrieval similarity weight
+    aux_mask = torch.ones(2, 6, dtype=torch.bool)
+    t_feats = torch.randn(2, 42)
+    has_t = torch.tensor([True, True])
+    is_c = torch.tensor([False, True])
+
+    with torch.no_grad():
+        # 1. GP Cholesky stays strictly on in-assay K=5 (ZERO auxiliary token pollution!)
+        out_rag = model(cand, ctx, ctx_fb, ctx_mask, t_feats, has_t, is_c, aux_feats=aux, aux_fb=aux_fb, aux_mask=aux_mask)
+        assert out_rag["state"]["gp_chol"].shape == (2, 2, 5, 5)
+        assert torch.isfinite(out_rag["mean"]).all()
+
+        # 2. Standalone (aux=None) works cleanly AND differs from RAG-augmented prior!
+        out_solo = model(cand, ctx, ctx_fb, ctx_mask, t_feats, has_t, is_c)
+        assert torch.isfinite(out_solo["mean"]).all()
+        assert not torch.allclose(out_rag["prior_mean"], out_solo["prior_mean"], atol=1e-5)
+
+        # 3. Auxiliary permutation invariance!
+        aperm = torch.tensor([4, 1, 5, 0, 3, 2])
+        out_rag_p = model(cand, ctx, ctx_fb, ctx_mask, t_feats, has_t, is_c, aux_feats=aux[:, aperm], aux_fb=aux_fb[:, aperm], aux_mask=aux_mask[:, aperm])
+        assert torch.allclose(out_rag["mean"], out_rag_p["mean"], atol=1e-5), "Cross-Assay RAG broke permutation invariance!"
+
+        # 4. t=0 zero-shot with RAG works cleanly!
+        out_t0_rag = model(cand, None, None, None, t_feats, has_t, is_c, aux_feats=aux, aux_fb=aux_fb, aux_mask=aux_mask)
+        assert torch.isfinite(out_t0_rag["mean"]).all()
+
+    # 5. Gradient flows cleanly through RAG parameters!
+    model.train()
+    model.zero_grad()
+    out_tr = model(cand, ctx, ctx_fb, ctx_mask, t_feats, has_t, is_c, aux_feats=aux, aux_fb=aux_fb, aux_mask=aux_mask)
+    out_tr["scores_ens"].pow(2).mean().backward()
+    assert model.feedback_encoder.aux_role_emb.grad is not None
+    assert model.feedback_encoder.aux_sim_to_film.weight.grad is not None
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(list(globals().items())):
         if _name.startswith("test_") and callable(_fn):

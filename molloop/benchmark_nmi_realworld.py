@@ -15,7 +15,28 @@ from .benchmark_retrieval import fit_zca_shrinkage_whitening
 from .data import BioAssayCorpus, encode_feedback_array
 from .evaluate import eval_closed_loop_discovery, paired_bootstrap_ci
 from .model import MolLoop
+from .rag import CrossAssayKnowledgeBank
 from .train_stage1 import load_checkpoint
+
+
+@torch.no_grad()
+def _rag_aux_for_target(
+    model: MolLoop,
+    rag_bank: CrossAssayKnowledgeBank | None,
+    target_feat_np: np.ndarray | None,
+    has_target: bool,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if rag_bank is None or (not model.config.use_cross_assay_rag) or (not has_target) or target_feat_np is None:
+        return None, None, None
+    af_np, afb_np, am_np = rag_bank.retrieve_by_target(target_feat_np, top_r=3, max_tokens=16)
+    if not bool(np.any(am_np)):
+        return None, None, None
+    return (
+        model.encode_molecules(torch.from_numpy(af_np).to(device)).unsqueeze(0),
+        torch.from_numpy(afb_np).unsqueeze(0).to(device),
+        torch.from_numpy(am_np).unsqueeze(0).to(device),
+    )
 
 
 # =============================================================================
@@ -29,6 +50,7 @@ def eval_temporal_prospective(
     *,
     min_test_year: int = 2021,
     locked_policy: str = "MolLoop_UCB",
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Strictly evaluate on brand-new unseen targets & records published >= min_test_year (2021-2026).
@@ -71,17 +93,21 @@ def eval_temporal_prospective(
             feats = corpus.get_mol_feats(mids)
             f_t = torch.from_numpy(feats).to(device)
             z_t = model.encode_molecules(f_t)
-            t_feat = torch.from_numpy(corpus.get_target_feat(a["target_idx"])).unsqueeze(0).to(device)
-            has_t = torch.tensor([a["target_idx"] >= 0], dtype=torch.bool, device=device)
+            t_feat_np = corpus.get_target_feat(a["target_idx"])
+            t_feat = torch.from_numpy(t_feat_np).unsqueeze(0).to(device)
+            has_target = a["target_idx"] >= 0
+            has_t = torch.tensor([has_target], dtype=torch.bool, device=device)
             is_c = torch.tensor([True], dtype=torch.bool, device=device)
+            az, afb, am = _rag_aux_for_target(model, rag_bank, t_feat_np, has_target, device)
 
             if k == 0:
-                st = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1)
+                st = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1, aux_z=az, aux_fb=afb, aux_mask=am)
             else:
                 fb = torch.from_numpy(encode_feedback_array(vals[ctx_i], True, drop_anchor=False)).unsqueeze(0).to(device)
                 st = model.infer_query_state(
                     z_t[ctx_i].unsqueeze(0), fb, torch.ones((1, k), dtype=torch.bool, device=device),
                     t_feat, has_t, is_c, ctx_feats=f_t[ctx_i].unsqueeze(0), batch_size=1,
+                    aux_z=az, aux_fb=afb, aux_mask=am,
                 )
             sc = model.score_embeddings(st, z_t[qry_i].unsqueeze(0), cand_feats=f_t[qry_i].unsqueeze(0))["mean"][0].cpu().numpy()
             yq = vals[qry_i]
@@ -103,11 +129,11 @@ def eval_temporal_prospective(
 
     # 2. Multi-round Closed-Loop Prospective Discovery (T=25, strictly fixed physical cutoff pAct >= 6.5!)
     policies = [
-        MolLoopPolicy(model, device, mode="ens_lookahead", name="MolLoop_ENS"),
-        MolLoopPolicy(model, device, mode="full", ucb_beta=0.5, name="MolLoop_UCB"),
-        MolLoopPolicy(model, device, mode="greedy", name="MolLoop_Greedy"),
-        MolLoopPolicy(model, device, mode="pos_only", ucb_beta=0.5, name="MolLoop_PosOnly"),
-        MolLoopPolicy(model, device, mode="static_t0", name="Static_t0"),
+        MolLoopPolicy(model, device, mode="ens_lookahead", rag_bank=rag_bank, name="MolLoop_ENS"),
+        MolLoopPolicy(model, device, mode="full", ucb_beta=0.5, rag_bank=rag_bank, name="MolLoop_UCB"),
+        MolLoopPolicy(model, device, mode="greedy", rag_bank=rag_bank, name="MolLoop_Greedy"),
+        MolLoopPolicy(model, device, mode="pos_only", ucb_beta=0.5, rag_bank=rag_bank, name="MolLoop_PosOnly"),
+        MolLoopPolicy(model, device, mode="static_t0", rag_bank=rag_bank, name="Static_t0"),
         TanimotoGPBO(ucb_beta=1.0, fp_dim=corpus.chem_fp_dim, name="Tanimoto_GP_BO"),
         RFActiveLearning(n_estimators=32, ucb_beta=0.5, name="RF_AL_UCB"),
         PosOnlyTanimotoPolicy(fp_dim=corpus.chem_fp_dim),
@@ -196,6 +222,7 @@ def eval_congeneric_lead_opt(
     rounds: int = 15,
     max_series: int = 80,
     locked_policy: str = "MolLoop_UCB",
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Real medicinal-chemistry Lead Optimization benchmark on unseen-target congeneric series!
@@ -233,9 +260,9 @@ def eval_congeneric_lead_opt(
     print(f"[LeadOpt-DMTA] Evaluating {len(series_list)} real unseen-target congeneric series", flush=True)
 
     policies = [
-        MolLoopPolicy(model, device, mode="ens_lookahead", name="MolLoop_ENS"),
-        MolLoopPolicy(model, device, mode="full", ucb_beta=0.35, name="MolLoop_UCB"),
-        MolLoopPolicy(model, device, mode="greedy", name="MolLoop_Greedy"),
+        MolLoopPolicy(model, device, mode="ens_lookahead", rag_bank=rag_bank, name="MolLoop_ENS"),
+        MolLoopPolicy(model, device, mode="full", ucb_beta=0.35, rag_bank=rag_bank, name="MolLoop_UCB"),
+        MolLoopPolicy(model, device, mode="greedy", rag_bank=rag_bank, name="MolLoop_Greedy"),
         TanimotoGPBO(ucb_beta=0.5, fp_dim=corpus.chem_fp_dim, name="Tanimoto_GP_BO"),
         RFActiveLearning(n_estimators=32, ucb_beta=0.5, name="RF_AL_UCB"),
         RandomPolicy(),
@@ -325,6 +352,7 @@ def eval_multi_objective_closed_loop(
     init_k: int = 8,
     rounds: int = 20,
     max_pairs: int = 40,
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Zero-shot multi-objective closed-loop discovery: find molecules simultaneously
@@ -385,12 +413,18 @@ def eval_multi_objective_closed_loop(
         feats = corpus.get_mol_feats(sh_mids)
         f_t = torch.from_numpy(feats).to(device)
         z_t = model.encode_molecules(f_t)
-        ta = torch.from_numpy(corpus.get_target_feat(a_d["target_idx"])).unsqueeze(0).to(device)
-        tb = torch.from_numpy(corpus.get_target_feat(b_d["target_idx"])).unsqueeze(0).to(device)
-        ha = torch.tensor([a_d["target_idx"] >= 0], dtype=torch.bool, device=device)
-        hb = torch.tensor([b_d["target_idx"] >= 0], dtype=torch.bool, device=device)
+        ta_np = corpus.get_target_feat(a_d["target_idx"])
+        tb_np = corpus.get_target_feat(b_d["target_idx"])
+        ta = torch.from_numpy(ta_np).unsqueeze(0).to(device)
+        tb = torch.from_numpy(tb_np).unsqueeze(0).to(device)
+        ha_b = a_d["target_idx"] >= 0
+        hb_b = b_d["target_idx"] >= 0
+        ha = torch.tensor([ha_b], dtype=torch.bool, device=device)
+        hb = torch.tensor([hb_b], dtype=torch.bool, device=device)
         ca = torch.tensor([bool(a_d["is_continuous"])], dtype=torch.bool, device=device)
         cb = torch.tensor([bool(b_d["is_continuous"])], dtype=torch.bool, device=device)
+        aza, afba, ama = _rag_aux_for_target(model, rag_bank, ta_np, ha_b, device)
+        azb, afbb, amb = _rag_aux_for_target(model, rag_bank, tb_np, hb_b, device)
         dual_ok = act_a & (~act_b)
 
         rng_p = np.random.default_rng(seed + pi * 53)
@@ -417,14 +451,20 @@ def eval_multi_objective_closed_loop(
                 else:
                     fba = torch.from_numpy(encode_feedback_array(va[obs_arr], bool(a_d["is_continuous"]), drop_anchor=False)).unsqueeze(0).to(device)
                     msk = torch.ones((1, len(obs)), dtype=torch.bool, device=device)
-                    sta = model.infer_query_state(z_t[obs_arr].unsqueeze(0), fba, msk, ta, ha, ca, ctx_feats=f_t[obs_arr].unsqueeze(0), batch_size=1)
+                    sta = model.infer_query_state(
+                        z_t[obs_arr].unsqueeze(0), fba, msk, ta, ha, ca, ctx_feats=f_t[obs_arr].unsqueeze(0), batch_size=1,
+                        aux_z=aza, aux_fb=afba, aux_mask=ama,
+                    )
                     oa = model.score_embeddings(sta, z_t.unsqueeze(0), cand_feats=f_t.unsqueeze(0))
                     sa = (oa["mean"][0] + 0.35 * oa["gp_std"][0]).cpu().numpy()
                     if mn == "MolLoop_SingleObj_A_Only":
                         sc = sa
                     else:
                         fbb = torch.from_numpy(encode_feedback_array(vb[obs_arr], bool(b_d["is_continuous"]), drop_anchor=False)).unsqueeze(0).to(device)
-                        stb = model.infer_query_state(z_t[obs_arr].unsqueeze(0), fbb, msk, tb, hb, cb, ctx_feats=f_t[obs_arr].unsqueeze(0), batch_size=1)
+                        stb = model.infer_query_state(
+                            z_t[obs_arr].unsqueeze(0), fbb, msk, tb, hb, cb, ctx_feats=f_t[obs_arr].unsqueeze(0), batch_size=1,
+                            aux_z=azb, aux_fb=afbb, aux_mask=amb,
+                        )
                         ob = model.score_embeddings(stb, z_t.unsqueeze(0), cand_feats=f_t.unsqueeze(0))
                         sb = ob["mean"][0].cpu().numpy()
                         sc = _zscore(sa) - 0.75 * _zscore(sb)
@@ -470,13 +510,14 @@ def eval_billion_scale_ivfpq(
     n_centroids: int = 256,
     n_lists: int = 256,
     nprobe: int = 16,
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Real GPU Product-Quantization (IVF-PQ, 32 bytes/molecule -> 32 GB for 1 BILLION molecules!)
     benchmark measuring exact Recall@500 fidelity on 1.09M unseen test assays AND measured GPU
     search latency scaling across 1M, 10M, 100M, and 1B-equivalent sharded scans!"""
     model.eval()
-    n_lib = len(corpus.mol_smiles)
+    n_lib = corpus.base_n_mols
     d = model.config.d_model
     assert d % n_subq == 0
     sub_d = d // n_subq
@@ -489,7 +530,7 @@ def eval_billion_scale_ivfpq(
         lib_z_cpu[s:e] = model.encode_molecules(bf).half().cpu()
     lib_z = lib_z_cpu.to(device)
 
-    train_mids = sorted({int(m) for aidx in corpus.assay_indices("train") for m in corpus.get_assay(int(aidx))["mol_ids"]})
+    train_mids = sorted({int(m) for aidx in corpus.assay_indices("train") for m in corpus.get_assay(int(aidx))["mol_ids"] if int(m) < n_lib})
     rng = np.random.default_rng(seed)
     samp = np.asarray(rng.choice(train_mids, size=min(100000, len(train_mids)), replace=False), dtype=np.int64)
     mu_np, W_np, Wdual_np = fit_zca_shrinkage_whitening(lib_z_cpu[samp].float().numpy(), whiten_lambda)
@@ -572,8 +613,14 @@ def eval_billion_scale_ivfpq(
         ctx_z = lib_z[torch.from_numpy(ctx_mids.astype(np.int64)).to(device)].float().unsqueeze(0)
         ctx_f = torch.from_numpy(corpus.get_mol_feats(ctx_mids)).unsqueeze(0).to(device)
         fb = torch.from_numpy(encode_feedback_array(vals[ctx_l], True)).unsqueeze(0).to(device)
-        t_feat = torch.from_numpy(corpus.get_target_feat(a["target_idx"])).unsqueeze(0).to(device)
-        st = model.infer_query_state(ctx_z, fb, torch.ones((1, 16), dtype=torch.bool, device=device), t_feat, torch.tensor([True], device=device), torch.tensor([True], device=device), ctx_feats=ctx_f, batch_size=1)
+        t_feat_np = corpus.get_target_feat(a["target_idx"])
+        t_feat = torch.from_numpy(t_feat_np).unsqueeze(0).to(device)
+        az, afb, am = _rag_aux_for_target(model, rag_bank, t_feat_np, True, device)
+        st = model.infer_query_state(
+            ctx_z, fb, torch.ones((1, 16), dtype=torch.bool, device=device), t_feat,
+            torch.tensor([True], device=device), torch.tensor([True], device=device), ctx_feats=ctx_f, batch_size=1,
+            aux_z=az, aux_fb=afb, aux_mask=am,
+        )
         q_m, _ = model.get_mips_query(st)
         q_w = torch.nn.functional.normalize(torch.matmul(q_m[0].float(), Wdual_t), dim=-1, eps=1e-6)
 
@@ -658,6 +705,7 @@ def eval_billion_scale_ivfpq(
 def main() -> None:
     p = argparse.ArgumentParser(description="NMI Real-World Proof Suites: Temporal, Lead-Opt, MPO, and 1B-Scale IVF-PQ")
     p.add_argument("--data", default="artifacts/bioassay-v1")
+    p.add_argument("--extra-data", default="", help="Optional extra training packs for Cross-Assay RAG bank")
     p.add_argument("--mol-emb", default="artifacts/bioassay-v1/mol_emb_ouroboros.npy")
     p.add_argument("--mol-fusion", default="concat")
     p.add_argument("--target-emb", default="artifacts/bioassay-v1/target_emb_esm2_pca128.npy,artifacts/bioassay-v1/target_emb_3d_pocket_128.npy")
@@ -665,6 +713,8 @@ def main() -> None:
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--suites", default="temporal,leadopt,mpo,billion", help="Comma-separated suites to run")
     p.add_argument("--locked-policy", default="MolLoop_UCB", help="Validation-locked primary policy for unbiased test CIs")
+    p.add_argument("--max-train-year", type=int, default=0, help="Causal temporal cutoff for RAG bank (e.g. 2020)")
+    p.add_argument("--no-rag", action="store_true")
     p.add_argument("--output", required=True)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
@@ -672,27 +722,41 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     corpus = BioAssayCorpus(
         args.data,
+        extra_dir=args.extra_data or None,
         mol_emb_path=args.mol_emb or None,
         target_emb_path=args.target_emb or None,
         mol_fusion=args.mol_fusion,
         target_fusion=args.target_fusion,
     )
     model, ckpt = load_checkpoint(args.checkpoint, device=device)
+    rag_bank = None
+    if model.config.use_cross_assay_rag and (not args.no_rag):
+        rag_bank = CrossAssayKnowledgeBank(
+            corpus, corpus.assay_indices("train"),
+            max_train_year=args.max_train_year,
+            target_3d_dim=model.config.target_3d_dim,
+            precompute_train_nbrs=False,
+            seed=args.seed,
+        )
     suite_set = {s.strip().lower() for s in args.suites.split(",") if s.strip()}
     report: dict = {"checkpoint": args.checkpoint, "step": ckpt.get("step"), "locked_policy": args.locked_policy}
 
     if "temporal" in suite_set:
         report["temporal_prospective_2021_2026"] = eval_temporal_prospective(
-            model, corpus, device, locked_policy=args.locked_policy, seed=args.seed
+            model, corpus, device, locked_policy=args.locked_policy, rag_bank=rag_bank, seed=args.seed
         )
     if "leadopt" in suite_set:
         report["congeneric_lead_opt_dmta"] = eval_congeneric_lead_opt(
-            model, corpus, device, locked_policy=args.locked_policy, seed=args.seed
+            model, corpus, device, locked_policy=args.locked_policy, rag_bank=rag_bank, seed=args.seed
         )
     if "mpo" in suite_set:
-        report["multi_objective_selectivity_safety"] = eval_multi_objective_closed_loop(model, corpus, device, seed=args.seed)
+        report["multi_objective_selectivity_safety"] = eval_multi_objective_closed_loop(
+            model, corpus, device, rag_bank=rag_bank, seed=args.seed
+        )
     if "billion" in suite_set:
-        report["billion_scale_ivfpq_retrieval"] = eval_billion_scale_ivfpq(model, corpus, device, seed=args.seed)
+        report["billion_scale_ivfpq_retrieval"] = eval_billion_scale_ivfpq(
+            model, corpus, device, rag_bank=rag_bank, seed=args.seed
+        )
 
     out_p = Path(args.output)
     out_p.parent.mkdir(parents=True, exist_ok=True)

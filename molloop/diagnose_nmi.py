@@ -18,10 +18,39 @@ from .baselines import (
     StaticPriorPlusGPBO,
     TanimotoGPBO,
 )
-from .data import BioAssayCorpus, encode_feedback_array
+from .data import BioAssayCorpus, compute_litpcba_exclusions, encode_feedback_array
 from .evaluate import eval_activity_cliffs, eval_closed_loop_discovery, eval_multi_objective_composition, paired_bootstrap_ci
 from .model import MolLoop
+from .rag import CrossAssayKnowledgeBank
 from .train_stage1 import load_checkpoint
+
+
+@torch.no_grad()
+def _get_rag_aux_tensors(
+    model: MolLoop,
+    rag_bank: CrossAssayKnowledgeBank | None,
+    device: torch.device,
+    *,
+    target_feat_np: np.ndarray | None = None,
+    has_target: bool = False,
+    obs_feats_np: np.ndarray | None = None,
+    obs_fb_np: np.ndarray | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if rag_bank is None or (not model.config.use_cross_assay_rag):
+        return None, None, None
+    if has_target and target_feat_np is not None:
+        af_np, afb_np, am_np = rag_bank.retrieve_by_target(target_feat_np, top_r=3, max_tokens=16)
+    elif obs_feats_np is not None and obs_fb_np is not None and len(obs_feats_np) > 0:
+        af_np, afb_np, am_np = rag_bank.retrieve_by_feedback(obs_feats_np, obs_fb_np, top_r=2, max_tokens=12)
+    else:
+        return None, None, None
+    if not bool(np.any(am_np)):
+        return None, None, None
+    return (
+        model.encode_molecules(torch.from_numpy(af_np).to(device)).unsqueeze(0),
+        torch.from_numpy(afb_np).unsqueeze(0).to(device),
+        torch.from_numpy(am_np).unsqueeze(0).to(device),
+    )
 
 
 def build_train_molecule_and_scaffold_sets(corpus: BioAssayCorpus) -> tuple[set[str], set[str]]:
@@ -48,6 +77,7 @@ def eval_double_disjoint_scaling(
     *,
     split: str = "test",
     k_values: list[int] = [0, 4, 8, 16, 32, 64],
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Evaluate BOTH All-Query and Strictly Double-Disjoint (Unseen-Target x Unseen-Mol/Scaffold) queries
@@ -82,8 +112,10 @@ def eval_double_disjoint_scaling(
             feats_np = corpus.get_mol_feats(mol_ids)
             feats_t = torch.from_numpy(feats_np).to(device)
             all_z = model.encode_molecules(feats_t)
-            has_t = torch.tensor([assay["target_idx"] >= 0], dtype=torch.bool, device=device)
-            t_feat = torch.from_numpy(corpus.get_target_feat(assay["target_idx"])).unsqueeze(0).to(device)
+            has_target = assay["target_idx"] >= 0
+            has_t = torch.tensor([has_target], dtype=torch.bool, device=device)
+            t_feat_np = corpus.get_target_feat(assay["target_idx"])
+            t_feat = torch.from_numpy(t_feat_np).unsqueeze(0).to(device)
             is_c = torch.tensor([is_cont], dtype=torch.bool, device=device)
 
             perm = rng.permutation(n)
@@ -91,13 +123,23 @@ def eval_double_disjoint_scaling(
             qry_idx = perm[k:]
             if k == 0:
                 ctx_z, ctx_f, fb_t, ctx_mask = None, None, None, None
+                fb_np = None
             else:
                 ctx_z = all_z[ctx_idx].unsqueeze(0)
                 ctx_f = feats_t[ctx_idx].unsqueeze(0)
-                fb_t = torch.from_numpy(encode_feedback_array(values[ctx_idx], is_cont, drop_anchor=False)).unsqueeze(0).to(device)
+                fb_np = encode_feedback_array(values[ctx_idx], is_cont, drop_anchor=False)
+                fb_t = torch.from_numpy(fb_np).unsqueeze(0).to(device)
                 ctx_mask = torch.ones((1, k), dtype=torch.bool, device=device)
 
-            st = model.infer_query_state(ctx_z, fb_t, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1)
+            aux_z, aux_fb, aux_mask = _get_rag_aux_tensors(
+                model, rag_bank, device,
+                target_feat_np=t_feat_np, has_target=has_target,
+                obs_feats_np=feats_np[ctx_idx] if k > 0 else None, obs_fb_np=fb_np,
+            )
+            st = model.infer_query_state(
+                ctx_z, fb_t, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1,
+                aux_z=aux_z, aux_fb=aux_fb, aux_mask=aux_mask,
+            )
             pred_all = model.score_embeddings(st, all_z[qry_idx].unsqueeze(0), cand_feats=feats_t[qry_idx].unsqueeze(0))["mean"][0].cpu().numpy()
             gp_all = gp.score_pool(feats_np, list(ctx_idx), values[ctx_idx], is_cont, None, False, rng, {})[qry_idx] if k > 0 else None
             y_q = values[qry_idx]
@@ -151,6 +193,7 @@ def eval_pure_zero_positive_falsification(
     sources: set[str] | None = None,
     n_failures_list: list[int] = [4, 8, 16],
     max_assays: int = 120,
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Pure 0-positive falsification test (BEFORE ANY positive is ever revealed — zero post-hit confound!).
@@ -202,11 +245,13 @@ def eval_pure_zero_positive_falsification(
             feats_t = torch.from_numpy(feats_np).to(device)
             all_z = model.encode_molecules(feats_t)
             has_target = assay["target_idx"] >= 0
-            t_feat = torch.from_numpy(corpus.get_target_feat(assay["target_idx"])).unsqueeze(0).to(device)
+            t_feat_np = corpus.get_target_feat(assay["target_idx"])
+            t_feat = torch.from_numpy(t_feat_np).unsqueeze(0).to(device)
             has_t = torch.tensor([has_target], dtype=torch.bool, device=device)
             is_c = torch.tensor([is_cont], dtype=torch.bool, device=device)
 
-            st0 = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1)
+            az_t0, afb_t0, am_t0 = _get_rag_aux_tensors(model, rag_bank, device, target_feat_np=t_feat_np, has_target=has_target)
+            st0 = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1, aux_z=az_t0, aux_fb=afb_t0, aux_mask=am_t0)
             s0 = model.score_embeddings(st0, all_z.unsqueeze(0), cand_feats=feats_t.unsqueeze(0))["mean"][0].cpu().numpy()
 
             # Top nf highest-scoring FALSE POSITIVES from the t=0 prior (0 positives!)
@@ -219,10 +264,15 @@ def eval_pure_zero_positive_falsification(
                 continue
 
             # 1. MolLoop with REAL top-prior failures (0 positives!)
-            fb_real = torch.from_numpy(encode_feedback_array(values[top_fp], is_cont)).unsqueeze(0).to(device)
+            fb_real_np = encode_feedback_array(values[top_fp], is_cont)
+            fb_real = torch.from_numpy(fb_real_np).unsqueeze(0).to(device)
+            az_r, afb_r, am_r = (az_t0, afb_t0, am_t0) if has_target else _get_rag_aux_tensors(
+                model, rag_bank, device, obs_feats_np=feats_np[top_fp], obs_fb_np=fb_real_np
+            )
             st_real = model.infer_query_state(
                 all_z[top_fp].unsqueeze(0), fb_real, torch.ones((1, nf), dtype=torch.bool, device=device),
                 t_feat, has_t, is_c, ctx_feats=feats_t[top_fp].unsqueeze(0), batch_size=1,
+                aux_z=az_r, aux_fb=afb_r, aux_mask=am_r,
             )
             s_real = model.score_embeddings(st_real, all_z[rem_idx].unsqueeze(0), cand_feats=feats_t[rem_idx].unsqueeze(0))["mean"][0].cpu().numpy()
 
@@ -240,6 +290,7 @@ def eval_pure_zero_positive_falsification(
             st_oth = model.infer_query_state(
                 oz_t.unsqueeze(0), fb_oth, torch.ones((1, nf), dtype=torch.bool, device=device),
                 t_feat, has_t, is_c, ctx_feats=of_t.unsqueeze(0), batch_size=1,
+                aux_z=az_t0, aux_fb=afb_t0, aux_mask=am_t0,
             )
             s_oth = model.score_embeddings(st_oth, all_z[rem_idx].unsqueeze(0), cand_feats=feats_t[rem_idx].unsqueeze(0))["mean"][0].cpu().numpy()
 
@@ -284,6 +335,7 @@ def eval_top_prior_failure_falsification(
     n_failures: int = 12,
     budget: int = 25,
     max_assays: int = 80,
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 42,
 ) -> dict:
     """Falsification test: Start with ZERO positives and N top-scoring FALSE POSITIVES from the t=0 prior!
@@ -333,12 +385,14 @@ def eval_top_prior_failure_falsification(
         feats_np = corpus.get_mol_feats(mol_ids)
         feats_t = torch.from_numpy(feats_np).to(device)
         all_z = model.encode_molecules(feats_t)
-        t_feat = torch.from_numpy(corpus.get_target_feat(assay["target_idx"])).unsqueeze(0).to(device)
+        t_feat_np = corpus.get_target_feat(assay["target_idx"])
+        t_feat = torch.from_numpy(t_feat_np).unsqueeze(0).to(device)
         has_t = torch.tensor([True], dtype=torch.bool, device=device)
         is_c = torch.tensor([True], dtype=torch.bool, device=device)
+        az_t, afb_t, am_t = _get_rag_aux_tensors(model, rag_bank, device, target_feat_np=t_feat_np, has_target=True)
 
         # Rank all molecules with static t=0 prior and pick the TOP n_failures FALSE POSITIVES!
-        st0 = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1)
+        st0 = model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1, aux_z=az_t, aux_fb=afb_t, aux_mask=am_t)
         s0 = model.score_embeddings(st0, all_z.unsqueeze(0), cand_feats=feats_t.unsqueeze(0))["mean"][0].cpu().numpy()
         neg_idx = np.where(~is_active)[0]
         top_fp = list(neg_idx[np.argsort(-s0[neg_idx])[:n_failures]])
@@ -368,7 +422,11 @@ def eval_top_prior_failure_falsification(
                 elif mname == "MolLoop_RealFailures":
                     obs_arr = np.array(obs, dtype=np.int64)
                     fb = torch.from_numpy(encode_feedback_array(values[obs_arr], True)).unsqueeze(0).to(device)
-                    st = model.infer_query_state(all_z[obs_arr].unsqueeze(0), fb, torch.ones((1, len(obs)), dtype=torch.bool, device=device), t_feat, has_t, is_c, ctx_feats=feats_t[obs_arr].unsqueeze(0), batch_size=1)
+                    st = model.infer_query_state(
+                        all_z[obs_arr].unsqueeze(0), fb, torch.ones((1, len(obs)), dtype=torch.bool, device=device),
+                        t_feat, has_t, is_c, ctx_feats=feats_t[obs_arr].unsqueeze(0), batch_size=1,
+                        aux_z=az_t, aux_fb=afb_t, aux_mask=am_t,
+                    )
                     out = model.score_embeddings(st, all_z.unsqueeze(0), cand_feats=feats_t.unsqueeze(0))
                     sc = (out["mean"][0] + 0.5 * out["std"][0]).cpu().numpy()
                 else:  # MolLoop_OtherAssayFailures (replace initial top_fp with other-assay negatives; append new picks normally)
@@ -381,7 +439,11 @@ def eval_top_prior_failure_falsification(
                     else:
                         cz, cf, cv = other_z_t.unsqueeze(0), other_f_t.unsqueeze(0), other_v
                     fb = torch.from_numpy(encode_feedback_array(cv, True)).unsqueeze(0).to(device)
-                    st = model.infer_query_state(cz, fb, torch.ones((1, len(cv)), dtype=torch.bool, device=device), t_feat, has_t, is_c, ctx_feats=cf, batch_size=1)
+                    st = model.infer_query_state(
+                        cz, fb, torch.ones((1, len(cv)), dtype=torch.bool, device=device),
+                        t_feat, has_t, is_c, ctx_feats=cf, batch_size=1,
+                        aux_z=az_t, aux_fb=afb_t, aux_mask=am_t,
+                    )
                     out = model.score_embeddings(st, all_z.unsqueeze(0), cand_feats=feats_t.unsqueeze(0))
                     sc = (out["mean"][0] + 0.5 * out["std"][0]).cpu().numpy()
 
@@ -433,6 +495,10 @@ def main() -> None:
     p.add_argument("--mol-fusion", type=str, default="concat", choices=["concat", "replace"])
     p.add_argument("--target-fusion", type=str, default="replace", choices=["replace", "concat"])
     p.add_argument("--split", default="test", choices=["valid", "test"])
+    p.add_argument("--exclude-litpcba", type=str, default="", help="Optional LIT-PCBA exclusion for ZeroLeak RAG bank")
+    p.add_argument("--max-train-year", type=int, default=0, help="Optional temporal cutoff for causal RAG bank")
+    p.add_argument("--max-train-assays", type=int, default=0, help="Optional cap on RAG bank assays to match Assay Scaling Law training budget")
+    p.add_argument("--no-rag", action="store_true", help="Disable Cross-Assay RAG bank at inference (ablation)")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
 
@@ -446,28 +512,61 @@ def main() -> None:
         target_fusion=args.target_fusion,
     )
     model, ckpt = load_checkpoint(args.checkpoint, device=device)
+    rag_bank = None
+    if model.config.use_cross_assay_rag and (not args.no_rag):
+        excl_mols, excl_tgts = (set(), set())
+        if args.exclude_litpcba:
+            excl_mols, excl_tgts = compute_litpcba_exclusions(args.data, args.exclude_litpcba, extra_dir=args.extra_data or None)
+        train_aids = [
+            i for i in corpus.assay_indices("train")
+            if int(corpus.assay_meta[i]["target_idx"]) not in excl_tgts
+        ]
+        if args.max_train_assays > 0 and len(train_aids) > args.max_train_assays:
+            from collections import defaultdict
+            rng_cap = np.random.default_rng(args.seed + 99991)
+            by_src = defaultdict(list)
+            for i in train_aids:
+                by_src[corpus.assay_meta[i]["source"]].append(i)
+            tot_a = len(train_aids)
+            kept = []
+            for sn in sorted(by_src.keys()):
+                sl = by_src[sn]
+                al = min(len(sl), max(1, int(round(args.max_train_assays * (len(sl) / tot_a)))))
+                kept.extend(rng_cap.choice(sl, size=al, replace=False).tolist())
+            if len(kept) > args.max_train_assays:
+                kept = rng_cap.choice(kept, size=args.max_train_assays, replace=False).tolist()
+            train_aids = sorted(int(x) for x in kept)
+        rag_bank = CrossAssayKnowledgeBank(
+            corpus,
+            train_aids,
+            exclude_mol_ids=excl_mols,
+            max_train_year=args.max_train_year,
+            target_3d_dim=model.config.target_3d_dim,
+            precompute_train_nbrs=False,
+            seed=args.seed,
+        )
     train_smiles, train_scafs = build_train_molecule_and_scaffold_sets(corpus)
     print(f"[Diag] Strict union train unique SMILES={len(train_smiles):,}, scaffolds={len(train_scafs):,}", flush=True)
 
     print("[Diag] 1. Double-Disjoint Static Scaling (Unseen Target x Unseen Mol/Scaffold)...", flush=True)
-    dd_scaling = eval_double_disjoint_scaling(model, corpus, device, train_smiles, train_scafs, split=args.split, seed=args.seed)
+    dd_scaling = eval_double_disjoint_scaling(model, corpus, device, train_smiles, train_scafs, split=args.split, rag_bank=rag_bank, seed=args.seed)
 
     print("[Diag] 2. Pure 0-Positive Failure Falsification (BEFORE first hit: BindingDB & Binary HTS!)...", flush=True)
-    pure_zero_pos_bdb = eval_pure_zero_positive_falsification(model, corpus, device, split=args.split, sources={"bindingdb"}, seed=args.seed)
-    pure_zero_pos_hts = eval_pure_zero_positive_falsification(model, corpus, device, split=args.split, sources={"pcba", "muv", "toxcast"}, seed=args.seed)
+    pure_zero_pos_bdb = eval_pure_zero_positive_falsification(model, corpus, device, split=args.split, sources={"bindingdb"}, rag_bank=rag_bank, seed=args.seed)
+    pure_zero_pos_hts = eval_pure_zero_positive_falsification(model, corpus, device, split=args.split, sources={"pcba", "muv", "toxcast"}, rag_bank=rag_bank, seed=args.seed)
 
     print("[Diag] 2b. Multi-Round Top-Prior Failure Falsification...", flush=True)
-    falsification = eval_top_prior_failure_falsification(model, corpus, device, split=args.split, seed=args.seed)
+    falsification = eval_top_prior_failure_falsification(model, corpus, device, split=args.split, rag_bank=rag_bank, seed=args.seed)
 
     print("[Diag] 3. Closed-Loop Multi-Round Discovery (BindingDB & Pocket-Free HTS)...", flush=True)
-    static_t0 = MolLoopPolicy(model, device, mode="static_t0", name="Static_t0_Prior")
+    static_t0 = MolLoopPolicy(model, device, mode="static_t0", rag_bank=rag_bank, name="Static_t0_Prior")
     policies = [
-        MolLoopPolicy(model, device, mode="ens_lookahead", name="MolLoop_v6_ENS"),
-        MolLoopPolicy(model, device, mode="budget_policy", name="MolLoop_v3_BudgetPolicy"),
-        MolLoopPolicy(model, device, mode="full", ucb_beta=0.5, name="MolLoop_v3_Full_UCB"),
-        MolLoopPolicy(model, device, mode="greedy", name="MolLoop_v3_Greedy"),
-        MolLoopPolicy(model, device, mode="pos_only", ucb_beta=0.5, name="MolLoop_v3_PosOnly"),
-        MolLoopPolicy(model, device, mode="no_target", ucb_beta=0.5, name="MolLoop_v3_NoTarget"),
+        MolLoopPolicy(model, device, mode="ens_lookahead", rag_bank=rag_bank, name="MolLoop_v6_ENS"),
+        MolLoopPolicy(model, device, mode="budget_policy", rag_bank=rag_bank, name="MolLoop_v3_BudgetPolicy"),
+        MolLoopPolicy(model, device, mode="full", ucb_beta=0.5, rag_bank=rag_bank, name="MolLoop_v3_Full_UCB"),
+        MolLoopPolicy(model, device, mode="greedy", rag_bank=rag_bank, name="MolLoop_v3_Greedy"),
+        MolLoopPolicy(model, device, mode="pos_only", ucb_beta=0.5, rag_bank=rag_bank, name="MolLoop_v3_PosOnly"),
+        MolLoopPolicy(model, device, mode="no_target", ucb_beta=0.5, rag_bank=rag_bank, name="MolLoop_v3_NoTarget"),
         static_t0,
         StaticPriorPlusGPBO(static_t0, gp_beta=1.0, fp_dim=corpus.chem_fp_dim, name="StaticPrior_plus_GP_BO"),
         TanimotoGPBO(ucb_beta=1.0, fp_dim=corpus.chem_fp_dim, name="Tanimoto_GP_BO"),

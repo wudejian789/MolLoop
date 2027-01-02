@@ -1,7 +1,7 @@
-"""Production inference API and CLI for MolLoop v8.
+"""Production inference API and CLI for MolLoop (Unified v10 Foundation Model).
 
 Supports:
-  1. Zero-shot open-loop virtual screening (t = 0) with target sequence & optional 3D pocket.
+  1. Zero-shot open-loop virtual screening (t = 0) with target sequence & optional 3D pocket (Holo X-ray or AlphaFoldDB).
   2. Closed-loop feedback-driven screening (t >= 1) from positive & negative experimental history
      using UCB, Greedy, or zero-parameter non-myopic MolLoop-ENS acquisition (zero fine-tuning).
   3. Zero-shot multi-objective optimization (MPO) by linearly composing standardized assay

@@ -775,6 +775,7 @@ class FastGPUMolLoopPolicy(BaseDiscoveryPolicy):
         prior_weight: float = 0.5,
         use_budget_policy: bool = False,
         use_ens_lookahead: bool = False,
+        rag_bank=None,
         name: str = "MolLoop",
     ):
         self.model = model
@@ -784,6 +785,7 @@ class FastGPUMolLoopPolicy(BaseDiscoveryPolicy):
         self.prior_weight = prior_weight
         self.use_budget_policy = use_budget_policy
         self.use_ens_lookahead = use_ens_lookahead
+        self.rag_bank = rag_bank
         self.name = name
 
     @torch.no_grad()
@@ -810,16 +812,48 @@ class FastGPUMolLoopPolicy(BaseDiscoveryPolicy):
         has_t = torch.tensor([eff_has_t], dtype=torch.bool, device=self.device)
         is_c = torch.tensor([is_continuous], dtype=torch.bool, device=self.device)
 
+        aux_z = aux_fb = aux_mask = None
+        if self.rag_bank is not None and self.model.config.use_cross_assay_rag:
+            if eff_has_t and target_feat is not None:
+                rag_key = f"rag_tgt_{id(self.model)}_{id(self.rag_bank)}"
+                if rag_key not in cache:
+                    af_np, afb_np, am_np = self.rag_bank.retrieve_by_target(target_feat[:req_t_dim], top_r=3, max_tokens=16)
+                    if bool(np.any(am_np)):
+                        cache[rag_key] = (
+                            self.model.encode_molecules(torch.from_numpy(af_np).to(self.device)).unsqueeze(0),
+                            torch.from_numpy(afb_np).unsqueeze(0).to(self.device),
+                            torch.from_numpy(am_np).unsqueeze(0).to(self.device),
+                        )
+                    else:
+                        cache[rag_key] = (None, None, None)
+                aux_z, aux_fb, aux_mask = cache[rag_key]
+            elif len(obs_indices) > 0:
+                obs_a = np.asarray(obs_indices, dtype=np.int64)
+                fb_np_r = encode_feedback_array(obs_values, is_continuous, drop_anchor=False)
+                af_np, afb_np, am_np = self.rag_bank.retrieve_by_feedback(
+                    np.asarray(pool_feats[obs_a], dtype=np.float32), fb_np_r, top_r=2, max_tokens=12
+                )
+                if bool(np.any(am_np)):
+                    aux_z = self.model.encode_molecules(torch.from_numpy(af_np).to(self.device)).unsqueeze(0)
+                    aux_fb = torch.from_numpy(afb_np).unsqueeze(0).to(self.device)
+                    aux_mask = torch.from_numpy(am_np).unsqueeze(0).to(self.device)
+
         ctx_f = None
         if len(obs_indices) == 0:
-            state = self.model.infer_query_state(None, None, None, t_feat, has_t, is_c, batch_size=1)
+            state = self.model.infer_query_state(
+                None, None, None, t_feat, has_t, is_c, batch_size=1,
+                aux_z=aux_z, aux_fb=aux_fb, aux_mask=aux_mask,
+            )
         else:
             obs = np.asarray(obs_indices, dtype=np.int64)
             ctx_z = pool_z_h[torch.from_numpy(obs).to(self.device)].float().unsqueeze(0)
             ctx_f = torch.from_numpy(np.asarray(pool_feats[obs], dtype=np.float32)).unsqueeze(0).to(self.device)
             fb = torch.from_numpy(encode_feedback_array(obs_values, is_continuous, drop_anchor=False)).unsqueeze(0).to(self.device)
             mask = torch.ones((1, len(obs)), dtype=torch.bool, device=self.device)
-            state = self.model.infer_query_state(ctx_z, fb, mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1)
+            state = self.model.infer_query_state(
+                ctx_z, fb, mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1,
+                aux_z=aux_z, aux_fb=aux_fb, aux_mask=aux_mask,
+            )
 
         # Score all N candidates in chunks of 8192 (exact MolLoop prior + residual multi-scale GP!)
         from .model import torch_aux_cos_sim
@@ -1198,17 +1232,24 @@ def eval_litpcba(args: argparse.Namespace) -> None:
     mol_ouro_all = np.load(lit_dir / "mol_emb_ouroboros.npy", mmap_mode="r")
     mol_scafs_all = json.loads((lit_dir / "mol_scaffolds.json").read_text(encoding="utf-8"))
     target_feats = np.load(lit_dir / "target_features.npy")
+    v10_258_p = lit_dir / "target_emb_esm2_3d_v10_258.npy"
     esm2_pca_p = lit_dir / "target_emb_esm2_pca128.npy"
-    if esm2_pca_p.exists():
-        esm2_pca = np.load(esm2_pca_p).astype(np.float32)
-        esm2_pca = esm2_pca / np.maximum(np.linalg.norm(esm2_pca, axis=-1, keepdims=True), 1e-6)
-        target_feats = np.concatenate([target_feats.astype(np.float32), esm2_pca], axis=-1)
     poc_3d_p = lit_dir / "target_emb_3d_pocket_128.npy"
-    if poc_3d_p.exists():
-        poc_3d = np.load(poc_3d_p).astype(np.float32)
+    if v10_258_p.exists():
+        v10_258 = np.load(v10_258_p).astype(np.float32)
         if getattr(args, "zero_3d_pocket", False):
-            poc_3d = np.zeros_like(poc_3d)
-        target_feats = np.concatenate([target_feats.astype(np.float32), poc_3d], axis=-1)
+            v10_258[:, 128:] = 0.0
+        target_feats = np.concatenate([target_feats.astype(np.float32), v10_258], axis=-1)
+    else:
+        if esm2_pca_p.exists():
+            esm2_pca = np.load(esm2_pca_p).astype(np.float32)
+            esm2_pca = esm2_pca / np.maximum(np.linalg.norm(esm2_pca, axis=-1, keepdims=True), 1e-6)
+            target_feats = np.concatenate([target_feats.astype(np.float32), esm2_pca], axis=-1)
+        if poc_3d_p.exists():
+            poc_3d = np.load(poc_3d_p).astype(np.float32)
+            if getattr(args, "zero_3d_pocket", False):
+                poc_3d = np.zeros_like(poc_3d)
+            target_feats = np.concatenate([target_feats.astype(np.float32), poc_3d], axis=-1)
     use_bp = bool(getattr(args, "use_budget_policy", False))
     use_ens = bool(getattr(args, "use_ens_lookahead", False))
 
@@ -1217,6 +1258,36 @@ def eval_litpcba(args: argparse.Namespace) -> None:
     ml_ouro, _ = load_checkpoint(args.molloop_ouro, device=device) if args.molloop_ouro and Path(args.molloop_ouro).exists() else (None, None)
     ml_fused, _ = load_checkpoint(args.molloop_fused, device=device) if getattr(args, "molloop_fused", None) and Path(args.molloop_fused).exists() else (None, None)
     ml_zero, _ = load_checkpoint(args.molloop_zero_litpcba, device=device) if getattr(args, "molloop_zero_litpcba", None) and Path(args.molloop_zero_litpcba).exists() else (None, None)
+
+    # Optional strictly train-only Cross-Assay RAG banks (separate strictly ZeroLeak bank for ml_zero!)
+    rag_bank_fused = None
+    rag_bank_zero = None
+    need_rag_f = ml_fused is not None and ml_fused.config.use_cross_assay_rag and (not getattr(args, "no_rag", False))
+    need_rag_z = ml_zero is not None and ml_zero.config.use_cross_assay_rag and (not getattr(args, "no_rag", False))
+    if (need_rag_f or need_rag_z) and getattr(args, "rag_data", ""):
+        from .data import compute_litpcba_exclusions
+        from .rag import CrossAssayKnowledgeBank
+
+        rag_corpus = BioAssayCorpus(
+            args.rag_data,
+            extra_dir=getattr(args, "rag_extra_data", "") or None,
+            mol_emb_path=getattr(args, "rag_mol_emb", "") or None,
+            target_emb_path=getattr(args, "rag_target_emb", "") or None,
+            mol_fusion="concat",
+            target_fusion="concat",
+        )
+        if need_rag_f:
+            rag_bank_fused = CrossAssayKnowledgeBank(
+                rag_corpus, rag_corpus.assay_indices("train"),
+                target_3d_dim=ml_fused.config.target_3d_dim, precompute_train_nbrs=False, seed=args.seed,
+            )
+        if need_rag_z:
+            ex_m, ex_t = compute_litpcba_exclusions(args.rag_data, args.litpcba_dir, extra_dir=getattr(args, "rag_extra_data", "") or None)
+            z_aids = [i for i in rag_corpus.assay_indices("train") if int(rag_corpus.assay_meta[i]["target_idx"]) not in ex_t]
+            rag_bank_zero = CrossAssayKnowledgeBank(
+                rag_corpus, z_aids, exclude_mol_ids=ex_m,
+                target_3d_dim=ml_zero.config.target_3d_dim, precompute_train_nbrs=False, seed=args.seed,
+            )
 
     ext_models = {}
     if not getattr(args, "skip_external_baselines", False):
@@ -1263,11 +1334,11 @@ def eval_litpcba(args: argparse.Namespace) -> None:
             t0_rec["MolLoop_Ouro_t0"] = compute_vs_metrics(labels, ml_o_t0)
         ml_fused_cache: dict = {}
         if ml_fused is not None and pool_fused is not None:
-            ml_f_t0 = FastGPUMolLoopPolicy(ml_fused, device).score_pool(pool_fused, [], np.array([]), False, t_feat, has_t, np.random.default_rng(0), ml_fused_cache)
+            ml_f_t0 = FastGPUMolLoopPolicy(ml_fused, device, rag_bank=rag_bank_fused).score_pool(pool_fused, [], np.array([]), False, t_feat, has_t, np.random.default_rng(0), ml_fused_cache)
             t0_rec["MolLoop_Fused_t0"] = compute_vs_metrics(labels, ml_f_t0)
         ml_zero_cache: dict = {}
         if ml_zero is not None and pool_fused is not None:
-            ml_z_t0 = FastGPUMolLoopPolicy(ml_zero, device).score_pool(pool_fused, [], np.array([]), False, t_feat, has_t, np.random.default_rng(0), ml_zero_cache)
+            ml_z_t0 = FastGPUMolLoopPolicy(ml_zero, device, rag_bank=rag_bank_zero).score_pool(pool_fused, [], np.array([]), False, t_feat, has_t, np.random.default_rng(0), ml_zero_cache)
             t0_rec["MolLoop_ZeroLeak_t0"] = compute_vs_metrics(labels, ml_z_t0)
         t0_scores_report.append(t0_rec)
 
@@ -1292,11 +1363,11 @@ def eval_litpcba(args: argparse.Namespace) -> None:
             policies_spec.insert(2, ("DrugCLIP_3D+MolLoop_Ouro", FastGPUMolLoopPolicy(ml_ouro, device, ucb_beta=0.35, drugclip_prior=dc_scores, prior_weight=0.5), pool_ouro, ml_ouro_cache))
             policies_spec.insert(4, ("MolLoop_Ouro", FastGPUMolLoopPolicy(ml_ouro, device, ucb_beta=0.35), pool_ouro, ml_ouro_cache))
         if ml_fused is not None and pool_fused is not None:
-            policies_spec.insert(2, ("DrugCLIP_3D+MolLoop_Fused", FastGPUMolLoopPolicy(ml_fused, device, ucb_beta=0.35, drugclip_prior=dc_scores, prior_weight=0.5, use_budget_policy=use_bp, use_ens_lookahead=use_ens), pool_fused, ml_fused_cache))
-            policies_spec.insert(4, ("MolLoop_Fused", FastGPUMolLoopPolicy(ml_fused, device, ucb_beta=0.35, use_budget_policy=use_bp, use_ens_lookahead=use_ens), pool_fused, ml_fused_cache))
+            policies_spec.insert(2, ("DrugCLIP_3D+MolLoop_Fused", FastGPUMolLoopPolicy(ml_fused, device, ucb_beta=0.35, drugclip_prior=dc_scores, prior_weight=0.5, use_budget_policy=use_bp, use_ens_lookahead=use_ens, rag_bank=rag_bank_fused), pool_fused, ml_fused_cache))
+            policies_spec.insert(4, ("MolLoop_Fused", FastGPUMolLoopPolicy(ml_fused, device, ucb_beta=0.35, use_budget_policy=use_bp, use_ens_lookahead=use_ens, rag_bank=rag_bank_fused), pool_fused, ml_fused_cache))
         if ml_zero is not None and pool_fused is not None:
-            policies_spec.insert(2, ("DrugCLIP_3D+MolLoop_ZeroLeak", FastGPUMolLoopPolicy(ml_zero, device, ucb_beta=0.35, drugclip_prior=dc_scores, prior_weight=0.5, use_budget_policy=use_bp, use_ens_lookahead=use_ens), pool_fused, ml_zero_cache))
-            policies_spec.insert(4, ("MolLoop_ZeroLeak", FastGPUMolLoopPolicy(ml_zero, device, ucb_beta=0.35, use_budget_policy=use_bp, use_ens_lookahead=use_ens), pool_fused, ml_zero_cache))
+            policies_spec.insert(2, ("DrugCLIP_3D+MolLoop_ZeroLeak", FastGPUMolLoopPolicy(ml_zero, device, ucb_beta=0.35, drugclip_prior=dc_scores, prior_weight=0.5, use_budget_policy=use_bp, use_ens_lookahead=use_ens, rag_bank=rag_bank_zero), pool_fused, ml_zero_cache))
+            policies_spec.insert(4, ("MolLoop_ZeroLeak", FastGPUMolLoopPolicy(ml_zero, device, ucb_beta=0.35, use_budget_policy=use_bp, use_ens_lookahead=use_ens, rag_bank=rag_bank_zero), pool_fused, ml_zero_cache))
         for arch, m in ext_models.items():
             policies_spec.append((f"Ext_{arch}", NeuralBaselinePolicy(m, device, ucb_beta=0.35, name=arch), pool_ecfp, ext_caches[arch]))
 
@@ -1404,6 +1475,23 @@ def eval_dude(args: argparse.Namespace) -> None:
     ml_fused, _ = load_checkpoint(args.molloop_fused, device=device) if getattr(args, "molloop_fused", None) and Path(args.molloop_fused).exists() else (None, None)
     ouro_enc = _load_ouroboros_encoder(device) if (ml_ouro is not None or ml_fused is not None) else None
 
+    rag_bank_dude = None
+    if ml_fused is not None and ml_fused.config.use_cross_assay_rag and (not getattr(args, "no_rag", False)) and getattr(args, "rag_data", ""):
+        from .rag import CrossAssayKnowledgeBank
+
+        rag_corpus = BioAssayCorpus(
+            args.rag_data,
+            extra_dir=getattr(args, "rag_extra_data", "") or None,
+            mol_emb_path=getattr(args, "rag_mol_emb", "") or None,
+            target_emb_path=getattr(args, "rag_target_emb", "") or None,
+            mol_fusion="concat",
+            target_fusion="concat",
+        )
+        rag_bank_dude = CrossAssayKnowledgeBank(
+            rag_corpus, rag_corpus.assay_indices("train"),
+            target_3d_dim=ml_fused.config.target_3d_dim, precompute_train_nbrs=False, seed=args.seed,
+        )
+
     ext_models = {}
     if not getattr(args, "skip_external_baselines", False):
         for arch in ("mhnfs", "adkf_ift", "actfound", "assayformer"):
@@ -1474,7 +1562,7 @@ def eval_dude(args: argparse.Namespace) -> None:
         if ml_fused is not None and pool_fused is not None:
             use_bp_d = bool(getattr(args, "use_budget_policy", False))
             use_ens_d = bool(getattr(args, "use_ens_lookahead", False))
-            policies_spec.insert(0, ("MolLoop_Fused", FastGPUMolLoopPolicy(ml_fused, device, ucb_beta=0.35, use_budget_policy=use_bp_d, use_ens_lookahead=use_ens_d), pool_fused, ml_fused_cache))
+            policies_spec.insert(0, ("MolLoop_Fused", FastGPUMolLoopPolicy(ml_fused, device, ucb_beta=0.35, use_budget_policy=use_bp_d, use_ens_lookahead=use_ens_d, rag_bank=rag_bank_dude), pool_fused, ml_fused_cache))
         for arch, m in ext_models.items():
             policies_spec.append((f"Ext_{arch}", NeuralBaselinePolicy(m, device, ucb_beta=0.35, name=arch), pool_ecfp, ext_caches[arch]))
 
@@ -1785,6 +1873,11 @@ def main() -> None:
     el.add_argument("--use-budget-policy", action="store_true")
     el.add_argument("--use-ens-lookahead", action="store_true")
     el.add_argument("--zero-3d-pocket", action="store_true", help="Zero out 3D pocket features to ablate sequence-only vs native 3D")
+    el.add_argument("--rag-data", default="", help="Optional training bioassay-v1 dir for Cross-Assay RAG bank")
+    el.add_argument("--rag-extra-data", default="", help="Optional comma-separated extra training packs for Cross-Assay RAG bank")
+    el.add_argument("--rag-mol-emb", default="", help="Optional mol emb path for RAG bank")
+    el.add_argument("--rag-target-emb", default="", help="Optional target emb path for RAG bank")
+    el.add_argument("--no-rag", action="store_true")
     el.add_argument("--skip-external-baselines", action="store_true")
     el.add_argument("--baselines-dir", default="artifacts/baselines")
     el.add_argument("--output", default="artifacts/eval-v3.1/litpcba_full_test.json")
@@ -1798,6 +1891,11 @@ def main() -> None:
     ed.add_argument("--molloop-fused", default=None)
     ed.add_argument("--use-budget-policy", action="store_true")
     ed.add_argument("--use-ens-lookahead", action="store_true")
+    ed.add_argument("--rag-data", default="")
+    ed.add_argument("--rag-extra-data", default="")
+    ed.add_argument("--rag-mol-emb", default="")
+    ed.add_argument("--rag-target-emb", default="")
+    ed.add_argument("--no-rag", action="store_true")
     ed.add_argument("--skip-external-baselines", action="store_true")
     ed.add_argument("--baselines-dir", default="artifacts/baselines")
     ed.add_argument("--output", default="artifacts/eval-v3.1/dude_102_test.json")

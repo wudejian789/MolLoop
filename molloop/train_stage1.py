@@ -16,6 +16,7 @@ from torch.utils.data import DataLoader
 from .data import AssayEpisodeDataset, BioAssayCorpus, compute_litpcba_exclusions, encode_feedback_array
 from .losses import unified_stage1_loss
 from .model import MolLoop, MolLoopConfig
+from .rag import CrossAssayKnowledgeBank
 
 
 def set_seed(seed: int) -> None:
@@ -35,6 +36,7 @@ def evaluate_validation(
     ctx_k: int = 16,
     closed_loop_rounds: int = 15,
     max_record_year: int = 0,
+    rag_bank: CrossAssayKnowledgeBank | None = None,
     seed: int = 123,
 ) -> dict[str, float]:
     """Evaluate strictly on held-out validation assays (static K-shot + mini closed-loop).
@@ -74,19 +76,40 @@ def evaluate_validation(
         all_feats = torch.from_numpy(corpus.get_mol_feats(mol_ids)).to(device)
         all_z = model.encode_molecules(all_feats)  # [N, D]
         has_target = assay["target_idx"] >= 0
-        t_feat = torch.from_numpy(corpus.get_target_feat(assay["target_idx"])).unsqueeze(0).to(device)
+        t_feat_np = corpus.get_target_feat(assay["target_idx"])
+        t_feat = torch.from_numpy(t_feat_np).unsqueeze(0).to(device)
         has_t = torch.tensor([has_target], dtype=torch.bool, device=device)
         is_c = torch.tensor([is_cont], dtype=torch.bool, device=device)
+
+        # Optional strictly train-only Cross-Assay RAG retrieval for this held-out validation assay
+        tgt_aux_z = tgt_aux_fb = tgt_aux_mask = None
+        if rag_bank is not None and model.config.use_cross_assay_rag and has_target:
+            af_np, afb_np, am_np = rag_bank.retrieve_by_target(t_feat_np, top_r=3, max_tokens=16)
+            if bool(np.any(am_np)):
+                tgt_aux_z = model.encode_molecules(torch.from_numpy(af_np).to(device)).unsqueeze(0)
+                tgt_aux_fb = torch.from_numpy(afb_np).unsqueeze(0).to(device)
+                tgt_aux_mask = torch.from_numpy(am_np).unsqueeze(0).to(device)
 
         # 1. Static K-shot evaluation
         perm = rng.permutation(n)
         ctx_idx = perm[:ctx_k]
         qry_idx = perm[ctx_k:]
-        fb = torch.from_numpy(encode_feedback_array(values[ctx_idx], is_cont, drop_anchor=False)).unsqueeze(0).to(device)
+        fb_np = encode_feedback_array(values[ctx_idx], is_cont, drop_anchor=False)
+        fb = torch.from_numpy(fb_np).unsqueeze(0).to(device)
         ctx_z = all_z[ctx_idx].unsqueeze(0)
         ctx_f = all_feats[ctx_idx].unsqueeze(0)
         ctx_mask = torch.ones((1, ctx_k), dtype=torch.bool, device=device)
-        state = model.infer_query_state(ctx_z, fb, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1)
+        a_z, a_fb, a_m = tgt_aux_z, tgt_aux_fb, tgt_aux_mask
+        if a_z is None and rag_bank is not None and model.config.use_cross_assay_rag:
+            af_np, afb_np, am_np = rag_bank.retrieve_by_feedback(all_feats[ctx_idx].cpu().numpy(), fb_np, top_r=2, max_tokens=12)
+            if bool(np.any(am_np)):
+                a_z = model.encode_molecules(torch.from_numpy(af_np).to(device)).unsqueeze(0)
+                a_fb = torch.from_numpy(afb_np).unsqueeze(0).to(device)
+                a_m = torch.from_numpy(am_np).unsqueeze(0).to(device)
+        state = model.infer_query_state(
+            ctx_z, fb, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1,
+            aux_z=a_z, aux_fb=a_fb, aux_mask=a_m,
+        )
         scores = model.score_embeddings(state, all_z[qry_idx].unsqueeze(0), cand_feats=all_feats[qry_idx].unsqueeze(0))["mean"][0].cpu().numpy()
         y_q = values[qry_idx]
 
@@ -108,7 +131,15 @@ def evaluate_validation(
             hits = 0
             for _ in range(closed_loop_rounds):
                 obs_arr = np.array(obs, dtype=np.int64)
-                fb_t = torch.from_numpy(encode_feedback_array(values[obs_arr], is_cont, drop_anchor=False)).unsqueeze(0).to(device)
+                fb_t_np = encode_feedback_array(values[obs_arr], is_cont, drop_anchor=False)
+                fb_t = torch.from_numpy(fb_t_np).unsqueeze(0).to(device)
+                cl_az, cl_afb, cl_am = tgt_aux_z, tgt_aux_fb, tgt_aux_mask
+                if cl_az is None and rag_bank is not None and model.config.use_cross_assay_rag:
+                    af_np, afb_np, am_np = rag_bank.retrieve_by_feedback(all_feats[obs_arr].cpu().numpy(), fb_t_np, top_r=2, max_tokens=12)
+                    if bool(np.any(am_np)):
+                        cl_az = model.encode_molecules(torch.from_numpy(af_np).to(device)).unsqueeze(0)
+                        cl_afb = torch.from_numpy(afb_np).unsqueeze(0).to(device)
+                        cl_am = torch.from_numpy(am_np).unsqueeze(0).to(device)
                 st = model.infer_query_state(
                     all_z[obs_arr].unsqueeze(0),
                     fb_t,
@@ -118,6 +149,9 @@ def evaluate_validation(
                     is_c,
                     ctx_feats=all_feats[obs_arr].unsqueeze(0),
                     batch_size=1,
+                    aux_z=cl_az,
+                    aux_fb=cl_afb,
+                    aux_mask=cl_am,
                 )
                 out = model.score_embeddings(st, all_z.unsqueeze(0), cand_feats=all_feats.unsqueeze(0))
                 ucb = (out["mean"][0] + 0.5 * out["std"][0]).cpu().numpy()
@@ -207,6 +241,8 @@ def train_stage1(args: argparse.Namespace) -> None:
         use_adaptive_delta_sar=args.use_adaptive_delta_sar,
         use_decoupled_xt_head=args.use_decoupled_xt_head,
         use_domain_kernel=args.use_domain_kernel,
+        use_mmp_delta_sar=args.use_mmp_delta_sar,
+        use_cross_assay_rag=args.use_cross_assay_rag,
     )
     model = MolLoop(cfg).to(device)
     ema_model = copy.deepcopy(model).eval() if args.ema_decay > 0.0 else None
@@ -236,8 +272,23 @@ def train_stage1(args: argparse.Namespace) -> None:
         n_bg_decoys=args.n_bg_decoys,
         p_binarize_cont=args.p_binarize_cont,
         exclude_hist_neg_from_cand=args.exclude_hist_neg_from_cand,
+        max_train_assays=args.max_train_assays,
+        max_aux=args.max_aux,
+        p_aux_dropout=args.p_aux_dropout,
         seed=args.seed,
     )
+    rag_bank = None
+    if args.use_cross_assay_rag:
+        rag_bank = CrossAssayKnowledgeBank(
+            corpus,
+            dataset.indices,
+            exclude_mol_ids=excl_mols,
+            max_train_year=args.max_train_year,
+            target_3d_dim=args.target_3d_dim,
+            precompute_train_nbrs=True,
+            seed=args.seed,
+        )
+        dataset.rag_bank = rag_bank
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=(device.type == "cuda"))
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -275,6 +326,9 @@ def train_stage1(args: argparse.Namespace) -> None:
                     target_feats=batch["target_feats"],
                     has_target=batch["has_target"],
                     assay_is_cont=batch["assay_is_cont"],
+                    aux_feats=batch.get("aux_feats"),
+                    aux_fb=batch.get("aux_fb"),
+                    aux_mask=batch.get("aux_mask"),
                 )
                 # Compute t=0 target state ONCE for Cross-Target DrugCLIP InfoNCE, Intra-Assay t=0 Ranking, & Context-Delta Loss!
                 t0_scores_ens = None
@@ -283,6 +337,15 @@ def train_stage1(args: argparse.Namespace) -> None:
                 need_xt = args.cross_target_weight > 0.0 and bool(batch["has_target"].any().item())
                 need_t0_intra = args.t0_intra_weight > 0.0 and bool(batch["has_target"].any().item())
                 need_delta = args.context_delta_weight > 0.0 and zf_mask is not None and bool(zf_mask.any().item())
+                t0_aux_z = None
+                if (
+                    args.use_cross_assay_rag
+                    and batch.get("aux_feats") is not None
+                    and batch.get("aux_mask") is not None
+                    and bool(batch["aux_mask"].any().item())
+                    and (need_xt or need_t0_intra or need_delta)
+                ):
+                    t0_aux_z = model.encode_molecules(batch["aux_feats"])
                 if need_xt or need_t0_intra:
                     st_t0 = model.infer_query_state(
                         None, None, None,
@@ -290,6 +353,9 @@ def train_stage1(args: argparse.Namespace) -> None:
                         has_target=batch["has_target"],
                         assay_is_cont=batch["assay_is_cont"],
                         batch_size=batch["cand_feats"].size(0),
+                        aux_z=t0_aux_z,
+                        aux_fb=batch.get("aux_fb") if t0_aux_z is not None else None,
+                        aux_mask=batch.get("aux_mask") if t0_aux_z is not None else None,
                     )
                     q_t0 = model.get_xt_query(st_t0)
                     if need_t0_intra:
@@ -308,6 +374,9 @@ def train_stage1(args: argparse.Namespace) -> None:
                             has_target=batch["has_target"],
                             assay_is_cont=batch["assay_is_cont"],
                             batch_size=batch["cand_feats"].size(0),
+                            aux_z=t0_aux_z.detach() if t0_aux_z is not None else None,
+                            aux_fb=batch.get("aux_fb") if t0_aux_z is not None else None,
+                            aux_mask=batch.get("aux_mask") if t0_aux_z is not None else None,
                         )
                         t0_scores_ens = model.score_embeddings(st_t0, out["cand_z"].detach())["scores_ens"]
 
@@ -423,7 +492,13 @@ def train_stage1(args: argparse.Namespace) -> None:
             if step % args.eval_every == 0 or step == args.steps:
                 eval_mod = ema_model if ema_model is not None else model
                 val_metrics = evaluate_validation(
-                    eval_mod, corpus, device, max_assays=args.val_assays, max_record_year=args.max_train_year, seed=args.seed + 7
+                    eval_mod,
+                    corpus,
+                    device,
+                    max_assays=args.val_assays,
+                    max_record_year=args.max_train_year,
+                    rag_bank=rag_bank,
+                    seed=args.seed + 7,
                 )
                 print(
                     f"  [Valid @ step {step}] cont_rho={val_metrics['val_cont_spearman']:.4f} | "
@@ -476,6 +551,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--use-adaptive-delta-sar", action="store_true", help="Enable v8 Local-Neighbor-Density-Adaptive DeltaSAR Gate")
     p.add_argument("--use-decoupled-xt-head", action="store_true", help="Enable Decoupled Cross-Target t=0 Projection Head (v6/v7)")
     p.add_argument("--use-domain-kernel", action="store_true", help="Enable Domain-Adaptive Continuous vs Binary 4-View Kernel Mixing (v6/v7)")
+    p.add_argument("--use-mmp-delta-sar", action="store_true", help="Enable v10 Directed Substructure-Delta MMP-DeltaSAR R-Group Head")
+    p.add_argument("--use-cross-assay-rag", action="store_true", help="Enable v10 Zero-Leakage Cross-Assay RAG-ICL")
+    p.add_argument("--max-train-assays", type=int, default=0, help="Optional stratified cap on training assays for Assay Scaling Law (0 = all)")
+    p.add_argument("--max-aux", type=int, default=16, help="Max retrieved cross-assay auxiliary tokens per episode")
+    p.add_argument("--p-aux-dropout", type=float, default=0.25, help="Dropout probability for cross-assay RAG tokens during training")
     p.add_argument("--p-binarize-cont", type=float, default=0.0, help="Fraction of target-bearing BindingDB episodes binarized at fixed pAct>=6.5 for target+3D binary supervision (v7)")
     p.add_argument("--exclude-hist-neg-from-cand", action="store_true", help="Strictly exclude observed historical negatives from binary candidates (kills Context-Delta shortcut, v7)")
     p.add_argument("--n-hard-bg-decoys", type=int, default=0, help="In-batch Stage-A hard-mimic background decoys per episode for Stage-B rerank alignment (v7)")

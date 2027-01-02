@@ -153,12 +153,14 @@ class MolLoopPolicy(BaseDiscoveryPolicy):
         *,
         mode: str = "full",
         ucb_beta: float = 0.5,
+        rag_bank=None,
         name: str | None = None,
     ):
         self.model = model
         self.device = device
         self.mode = mode
         self.ucb_beta = 0.0 if mode == "greedy" else ucb_beta
+        self.rag_bank = rag_bank
         self.name = name or f"MolLoop_{mode}"
 
     @torch.no_grad()
@@ -224,8 +226,32 @@ class MolLoopPolicy(BaseDiscoveryPolicy):
                 fb_t = torch.from_numpy(encode_feedback_array(vals_arr, is_continuous, drop_anchor=False)).unsqueeze(0).to(self.device)
                 ctx_mask = torch.ones((1, len(obs_arr)), dtype=torch.bool, device=self.device)
 
+        aux_z = aux_fb = aux_mask = None
+        if self.rag_bank is not None and self.model.config.use_cross_assay_rag:
+            if use_target and target_feat is not None:
+                rag_key = f"rag_tgt_{id(self.model)}_{id(self.rag_bank)}"
+                if rag_key not in cache:
+                    af_np, afb_np, am_np = self.rag_bank.retrieve_by_target(target_feat, top_r=3, max_tokens=16)
+                    if bool(np.any(am_np)):
+                        cache[rag_key] = (
+                            self.model.encode_molecules(torch.from_numpy(af_np).to(self.device)).unsqueeze(0),
+                            torch.from_numpy(afb_np).unsqueeze(0).to(self.device),
+                            torch.from_numpy(am_np).unsqueeze(0).to(self.device),
+                        )
+                    else:
+                        cache[rag_key] = (None, None, None)
+                aux_z, aux_fb, aux_mask = cache[rag_key]
+            elif len(obs_arr) > 0 and self.mode != "static_t0":
+                fb_obs_np = encode_feedback_array(vals_arr, is_continuous, drop_anchor=False)
+                af_np, afb_np, am_np = self.rag_bank.retrieve_by_feedback(pool_feats[obs_arr], fb_obs_np, top_r=2, max_tokens=12)
+                if bool(np.any(am_np)):
+                    aux_z = self.model.encode_molecules(torch.from_numpy(af_np).to(self.device)).unsqueeze(0)
+                    aux_fb = torch.from_numpy(afb_np).unsqueeze(0).to(self.device)
+                    aux_mask = torch.from_numpy(am_np).unsqueeze(0).to(self.device)
+
         state = self.model.infer_query_state(
-            ctx_z, fb_t, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1
+            ctx_z, fb_t, ctx_mask, t_feat, has_t, is_c, ctx_feats=ctx_f, batch_size=1,
+            aux_z=aux_z, aux_fb=aux_fb, aux_mask=aux_mask,
         )
         cand_sim = torch_tanimoto_sim(pool_f.unsqueeze(0), ctx_f, self.model.config.chem_fp_dim) if ctx_f is not None else None
         out = self.model.score_embeddings(state, pool_z.unsqueeze(0), cand_feats=pool_f.unsqueeze(0), chem_sim=cand_sim)
